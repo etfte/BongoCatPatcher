@@ -373,11 +373,27 @@ public static class PatcherCore
             var nestedC = catInventory.NestedTypes.FirstOrDefault(nt => nt.Name == "<>c");
             if (nestedC != null)
             {
-                var b29_5 = nestedC.Methods.FirstOrDefault(m => m.Name == "<HandleInventoryUpdate>b__29_5");
-                if (b29_5 != null)
+                var isNewResetLambdas = nestedC.Methods.Where(m =>
+                    m.Name.StartsWith("<HandleInventoryUpdate>") &&
+                    m.ReturnType.FullName == "System.Boolean" &&
+                    m.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("GetTotalQuantity") == true)).ToList();
+
+                if (isNewResetLambdas.Count > 0)
                 {
-                    PatchReturnBool(b29_5, true);
+                    foreach (var lambda in isNewResetLambdas)
+                    {
+                        PatchReturnBool(lambda, true);
+                    }
                     log?.Invoke("  [+] CatInventory.HandleInventoryUpdate -> авто-сброс IsNew для всех предметов");
+                }
+                else
+                {
+                    var fallback = nestedC.Methods.FirstOrDefault(m => m.Name == "<HandleInventoryUpdate>b__29_5" || m.Name == "<HandleInventoryUpdate>b__30_5");
+                    if (fallback != null)
+                    {
+                        PatchReturnBool(fallback, true);
+                        log?.Invoke("  [+] CatInventory.HandleInventoryUpdate -> авто-сброс IsNew для всех предметов");
+                    }
                 }
             }
         }
