@@ -20,6 +20,7 @@ public class PatcherForm : Form
     private Button btnMods = null!;
     private Button btnGameDir = null!;
     private Button btnWatch = null!;
+    private CheckBox chkAutoChest = null!;
 
     private string? currentAssemblyPath;
     private CancellationTokenSource? watcherCts;
@@ -128,6 +129,27 @@ public class PatcherForm : Form
         pnlPath.Controls.Add(txtPath);
         pnlPath.Controls.Add(btnBrowse);
 
+        // Options section
+        var pnlOptions = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 36,
+            Padding = new Padding(18, 4, 16, 4)
+        };
+
+        chkAutoChest = new CheckBox
+        {
+            Text = "📦 Авто-открытие сундуков в фоне 24/7 (покупает сундуки Steam по таймеру за накопленные тапы)",
+            Checked = true,
+            AutoSize = true,
+            ForeColor = Color.FromArgb(228, 228, 231),
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular),
+            Location = new Point(18, 6),
+            Cursor = Cursors.Hand
+        };
+
+        pnlOptions.Controls.Add(chkAutoChest);
+
         // Buttons section
         var pnlButtons = new FlowLayoutPanel
         {
@@ -187,6 +209,7 @@ public class PatcherForm : Form
 
         Controls.Add(pnlLog);
         Controls.Add(pnlButtons);
+        Controls.Add(pnlOptions);
         Controls.Add(pnlPath);
         Controls.Add(pnlHeader);
     }
@@ -250,11 +273,12 @@ public class PatcherForm : Form
         }
 
         bool isPatched = PatcherCore.CheckIfPatched(currentAssemblyPath);
+        bool hasAutoChest = isPatched && PatcherCore.CheckAutoChestPatched(currentAssemblyPath);
         if (isPatched)
         {
-            lblStatus.Text = "✔ ПРОПАТЧЕНА";
+            lblStatus.Text = hasAutoChest ? "✔ ПАТЧ + АВТО-СУНДУКИ" : "✔ ПРОПАТЧЕНА";
             lblStatus.BackColor = Color.FromArgb(16, 185, 129);
-            if (announce) Log("[i] Статус: Сборка пропатчена (все скины, постоянная экипировка и PawPass активны).");
+            if (announce) Log($"[i] Статус: Сборка пропатчена (авто-сундуки: {(hasAutoChest ? "ВКЛ" : "ВЫКЛ")}).");
         }
         else
         {
@@ -356,13 +380,21 @@ public class PatcherForm : Form
         }
 
         Log("Запуск процесса патчинга сборки...");
-        bool ok = PatcherCore.ApplyPatch(currentAssemblyPath, Log);
+        bool autoChest = chkAutoChest.Checked;
+        bool ok = PatcherCore.ApplyPatch(currentAssemblyPath, Log, autoChest);
         UpdateStatus();
 
         if (ok)
         {
             Log("[V] Патч успешно завершён!");
-            MessageBox.Show("Патч успешно применён!\n\nВсе скины, аксессуары и PawPass разблокированы (баланс монет не изменён).", "Успех", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            string chestMsg = autoChest
+                ? "\nАвто-открытие таймерных сундуков в фоне 24/7: ВКЛЮЧЕНО."
+                : "\nАвто-открытие сундуков: ВЫКЛЮЧЕНО.";
+            MessageBox.Show(
+                "Патч успешно применён!\n\nВсе скины, аксессуары и PawPass разблокированы (баланс монет не изменён)." + chestMsg,
+                "Успех",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
         }
     }
 
@@ -427,6 +459,7 @@ public class PatcherForm : Form
         btnWatch.BackColor = Color.FromArgb(16, 185, 129);
         btnWatch.Text = "🛡️ Защита активна";
 
-        Task.Run(() => PatcherCore.StartWatcher(currentAssemblyPath, Log, watcherCts.Token));
+        bool autoChest = chkAutoChest.Checked;
+        Task.Run(() => PatcherCore.StartWatcher(currentAssemblyPath, Log, watcherCts.Token, autoChest));
     }
 }

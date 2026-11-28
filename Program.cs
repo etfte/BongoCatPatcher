@@ -37,6 +37,7 @@ class Program
         bool isRemoveSteamHook = false;
         bool forceCli = false;
         bool forceGui = false;
+        bool autoOpenChests = true;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -55,6 +56,8 @@ class Program
             else if (arg is "-l" or "--launch") isLaunch = true;
             else if (arg is "--install-steam-hook") isInstallSteamHook = true;
             else if (arg is "--remove-steam-hook") isRemoveSteamHook = true;
+            else if (arg is "--no-auto-chest") autoOpenChests = false;
+            else if (arg is "--auto-chest") autoOpenChests = true;
             else if (arg is "-p" or "--path")
             {
                 if (i + 1 < args.Length)
@@ -120,11 +123,13 @@ class Program
         }
 
         bool isPatched = PatcherCore.CheckIfPatched(assemblyPath);
+        bool hasAutoChest = isPatched && PatcherCore.CheckAutoChestPatched(assemblyPath);
 
         if (isStatusCheck)
         {
             Console.WriteLine();
             logCli($"[STATUS] Сборка: {(isPatched ? "ПРОПАТЧЕНА (все скины, экипировка и PawPass разблокированы)" : "ОРИГИНАЛЬНАЯ / ЧИСТАЯ")}");
+            logCli($"[STATUS] Авто-открытие сундуков 24/7: {(hasAutoChest ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
             bool hookInstalled = SteamIntegration.IsSteamHookInstalled();
             logCli($"[STATUS] Steam Launch Hook: {(hookInstalled ? "АКТИВЕН" : "НЕ АКТИВЕН")}");
             return 0;
@@ -145,7 +150,7 @@ class Program
             };
 
             logCli("[*] Запуск в режиме защиты от обновлений Steam (нажмите Ctrl+C для выхода)...");
-            PatcherCore.StartWatcher(assemblyPath, logCli, cts.Token);
+            PatcherCore.StartWatcher(assemblyPath, logCli, cts.Token, autoOpenChests);
             return 0;
         }
 
@@ -155,11 +160,11 @@ class Program
             logCli("[!] Сборка уже пропатчена. Применяем актуальное обновление патчей...");
         }
 
-        bool success = PatcherCore.ApplyPatch(assemblyPath, logCli);
+        bool success = PatcherCore.ApplyPatch(assemblyPath, logCli, autoOpenChests);
         if (success)
         {
             Console.WriteLine();
-            logCli("[V] Патч успешно применён! Все скины и PawPass разблокированы.");
+            logCli($"[V] Патч успешно применён! Все скины, PawPass{(autoOpenChests ? " и авто-открытие сундуков 24/7" : "")} активны.");
             return 0;
         }
 
@@ -193,6 +198,7 @@ class Program
         Console.WriteLine("  -s, --status              Проверить статус сборки и хука Steam");
         Console.WriteLine("  -r, --restore             Восстановить оригинальную сборку из резервной копии");
         Console.WriteLine("  -w, --watch               Запустить Steam Update Guardian (мониторинг)");
+        Console.WriteLine("  --no-auto-chest           Не включать авто-открытие сундуков при патчинге");
         Console.WriteLine("  -h, --help                Показать эту справку");
         Console.WriteLine();
         Console.WriteLine("Примеры:");
