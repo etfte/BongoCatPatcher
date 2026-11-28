@@ -20,7 +20,11 @@ public class PatcherForm : Form
     private Button btnMods = null!;
     private Button btnGameDir = null!;
     private Button btnWatch = null!;
+
     private CheckBox chkAutoChest = null!;
+    private CheckBox chkAutoPromo = null!;
+    private CheckBox chkAutoExchange = null!;
+    private CheckBox chkAutoPawPass = null!;
 
     private string? currentAssemblyPath;
     private CancellationTokenSource? watcherCts;
@@ -34,8 +38,8 @@ public class PatcherForm : Form
     private void InitializeComponents()
     {
         Text = "Bongo Cat Assembly Patcher";
-        Size = new Size(820, 620);
-        MinimumSize = new Size(740, 540);
+        Size = new Size(840, 680);
+        MinimumSize = new Size(760, 590);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(24, 24, 27);
         ForeColor = Color.FromArgb(244, 244, 245);
@@ -61,7 +65,7 @@ public class PatcherForm : Form
 
         var lblSubtitle = new Label
         {
-            Text = "Чистая разблокировка всех скинов, постоянная экипировка и PawPass (без накрутки монет)",
+            Text = "Все скины, промо-предметы Steam, авто-сундуки, авто-крафт и PawPass (без накрутки монет)",
             Font = new Font("Segoe UI", 9f),
             ForeColor = Color.FromArgb(161, 161, 170),
             AutoSize = true,
@@ -76,8 +80,8 @@ public class PatcherForm : Form
             BackColor = Color.FromArgb(63, 63, 70),
             AutoSize = false,
             TextAlign = ContentAlignment.MiddleCenter,
-            Size = new Size(220, 34),
-            Location = new Point(570, 20),
+            Size = new Size(225, 34),
+            Location = new Point(585, 20),
             Anchor = AnchorStyles.Top | AnchorStyles.Right
         };
 
@@ -104,7 +108,7 @@ public class PatcherForm : Form
         txtPath = new TextBox
         {
             Location = new Point(18, 30),
-            Width = 640,
+            Width = 660,
             Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             BackColor = Color.FromArgb(39, 39, 42),
             ForeColor = Color.FromArgb(228, 228, 231),
@@ -115,7 +119,7 @@ public class PatcherForm : Form
         var btnBrowse = new Button
         {
             Text = "Обзор...",
-            Location = new Point(670, 28),
+            Location = new Point(690, 28),
             Size = new Size(110, 27),
             Anchor = AnchorStyles.Top | AnchorStyles.Right,
             BackColor = Color.FromArgb(63, 63, 70),
@@ -129,26 +133,29 @@ public class PatcherForm : Form
         pnlPath.Controls.Add(txtPath);
         pnlPath.Controls.Add(btnBrowse);
 
-        // Options section
-        var pnlOptions = new Panel
+        // Modular automation options section (2x2 grid)
+        var pnlOptions = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 36,
-            Padding = new Padding(18, 4, 16, 4)
+            Height = 68,
+            ColumnCount = 2,
+            RowCount = 2,
+            Padding = new Padding(16, 2, 16, 4)
         };
+        pnlOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+        pnlOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
 
-        chkAutoChest = new CheckBox
-        {
-            Text = "📦 Авто-открытие сундуков в фоне 24/7 (покупает сундуки Steam по таймеру за накопленные тапы)",
-            Checked = true,
-            AutoSize = true,
-            ForeColor = Color.FromArgb(228, 228, 231),
-            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular),
-            Location = new Point(18, 6),
-            Cursor = Cursors.Hand
-        };
+        chkAutoChest = CreateOptionCheckBox("📦 Авто-открытие сундуков 24/7 (по таймеру за тапы)");
+        chkAutoPromo = CreateOptionCheckBox("🎁 Авто-выдача секретных промо-предметов и кодов в Steam");
+        chkAutoExchange = CreateOptionCheckBox("♻️ Авто-крафт дубликатов (10 лишних ➔ редкость выше)");
+        chkAutoPawPass = CreateOptionCheckBox("🐾 Авто-сбор достигнутых наград сезона PawPass");
 
-        pnlOptions.Controls.Add(chkAutoChest);
+        pnlOptions.Controls.Add(chkAutoChest, 0, 0);
+        pnlOptions.Controls.Add(chkAutoPromo, 1, 0);
+        pnlOptions.Controls.Add(chkAutoExchange, 0, 1);
+        pnlOptions.Controls.Add(chkAutoPawPass, 1, 1);
 
         // Buttons section
         var pnlButtons = new FlowLayoutPanel
@@ -214,6 +221,27 @@ public class PatcherForm : Form
         Controls.Add(pnlHeader);
     }
 
+    private CheckBox CreateOptionCheckBox(string text)
+    {
+        return new CheckBox
+        {
+            Text = text,
+            Checked = true,
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            ForeColor = Color.FromArgb(228, 228, 231),
+            Font = new Font("Segoe UI", 9f, FontStyle.Regular),
+            Cursor = Cursors.Hand,
+            Margin = new Padding(2, 2, 8, 2)
+        };
+    }
+
+    private PatchOptions ReadSelectedOptions() => new(
+        AutoOpenChests: chkAutoChest.Checked,
+        AutoGrantPromos: chkAutoPromo.Checked,
+        AutoExchangeDuplicates: chkAutoExchange.Checked,
+        AutoClaimPawPass: chkAutoPawPass.Checked);
+
     private Button CreateButton(string text, Color backColor, int width, int height)
     {
         var btn = new Button
@@ -251,7 +279,15 @@ public class PatcherForm : Form
         if (!string.IsNullOrEmpty(currentAssemblyPath))
         {
             txtPath.Text = currentAssemblyPath;
-            UpdateStatus();
+            var status = PatcherCore.GetPatchStatus(currentAssemblyPath);
+            if (status.IsPatched && status.EnabledAutomationsCount > 0)
+            {
+                chkAutoChest.Checked = status.AutoOpenChests;
+                chkAutoPromo.Checked = status.AutoGrantPromos;
+                chkAutoExchange.Checked = status.AutoExchangeDuplicates;
+                chkAutoPawPass.Checked = status.AutoClaimPawPass;
+            }
+            UpdateStatus(announce: true);
         }
         else
         {
@@ -272,13 +308,19 @@ public class PatcherForm : Form
             return;
         }
 
-        bool isPatched = PatcherCore.CheckIfPatched(currentAssemblyPath);
-        bool hasAutoChest = isPatched && PatcherCore.CheckAutoChestPatched(currentAssemblyPath);
-        if (isPatched)
+        var status = PatcherCore.GetPatchStatus(currentAssemblyPath);
+        if (status.IsPatched)
         {
-            lblStatus.Text = hasAutoChest ? "✔ ПАТЧ + АВТО-СУНДУКИ" : "✔ ПРОПАТЧЕНА";
+            int count = status.EnabledAutomationsCount;
+            lblStatus.Text = count > 0 ? $"✔ ПАТЧ + АВТО ({count}/4)" : "✔ ПРОПАТЧЕНА";
             lblStatus.BackColor = Color.FromArgb(16, 185, 129);
-            if (announce) Log($"[i] Статус: Сборка пропатчена (авто-сундуки: {(hasAutoChest ? "ВКЛ" : "ВЫКЛ")}).");
+            if (announce)
+            {
+                Log($"[i] Статус: Сборка пропатчена (Сундуки: {(status.AutoOpenChests ? "ВКЛ" : "ВЫКЛ")}, " +
+                    $"Промо: {(status.AutoGrantPromos ? "ВКЛ" : "ВЫКЛ")}, " +
+                    $"Крафт: {(status.AutoExchangeDuplicates ? "ВКЛ" : "ВЫКЛ")}, " +
+                    $"PawPass: {(status.AutoClaimPawPass ? "ВКЛ" : "ВЫКЛ")}).");
+            }
         }
         else
         {
@@ -380,18 +422,20 @@ public class PatcherForm : Form
         }
 
         Log("Запуск процесса патчинга сборки...");
-        bool autoChest = chkAutoChest.Checked;
-        bool ok = PatcherCore.ApplyPatch(currentAssemblyPath, Log, autoChest);
+        var options = ReadSelectedOptions();
+        bool ok = PatcherCore.ApplyPatch(currentAssemblyPath, Log, options);
         UpdateStatus();
 
         if (ok)
         {
             Log("[V] Патч успешно завершён!");
-            string chestMsg = autoChest
-                ? "\nАвто-открытие таймерных сундуков в фоне 24/7: ВКЛЮЧЕНО."
-                : "\nАвто-открытие сундуков: ВЫКЛЮЧЕНО.";
             MessageBox.Show(
-                "Патч успешно применён!\n\nВсе скины, аксессуары и PawPass разблокированы (баланс монет не изменён)." + chestMsg,
+                "Патч успешно применён!\n\n" +
+                "• Все скины, аксессуары и PawPass: РАЗБЛОКИРОВАНЫ\n" +
+                $"• Авто-сундуки 24/7: {(options.AutoOpenChests ? "ВКЛ" : "ВЫКЛ")}\n" +
+                $"• Секретные промо-предметы Steam: {(options.AutoGrantPromos ? "ВКЛ" : "ВЫКЛ")}\n" +
+                $"• Авто-крафт дубликатов (10 ➔ выше): {(options.AutoExchangeDuplicates ? "ВКЛ" : "ВЫКЛ")}\n" +
+                $"• Авто-сбор наград PawPass: {(options.AutoClaimPawPass ? "ВКЛ" : "ВЫКЛ")}",
                 "Успех",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
@@ -459,7 +503,7 @@ public class PatcherForm : Form
         btnWatch.BackColor = Color.FromArgb(16, 185, 129);
         btnWatch.Text = "🛡️ Защита активна";
 
-        bool autoChest = chkAutoChest.Checked;
-        Task.Run(() => PatcherCore.StartWatcher(currentAssemblyPath, Log, watcherCts.Token, autoChest));
+        var options = ReadSelectedOptions();
+        Task.Run(() => PatcherCore.StartWatcher(currentAssemblyPath, Log, watcherCts.Token, options));
     }
 }

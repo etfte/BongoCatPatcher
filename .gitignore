@@ -5,3 +5,8 @@
 *.suo
 .vs/
 .idea/
+.env*
+*.bak
+*.log
+*.dmp
+GEMINI.md

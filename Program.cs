@@ -37,7 +37,11 @@ class Program
         bool isRemoveSteamHook = false;
         bool forceCli = false;
         bool forceGui = false;
+
         bool autoOpenChests = true;
+        bool autoGrantPromos = true;
+        bool autoExchangeDuplicates = true;
+        bool autoClaimPawPass = true;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -58,6 +62,12 @@ class Program
             else if (arg is "--remove-steam-hook") isRemoveSteamHook = true;
             else if (arg is "--no-auto-chest") autoOpenChests = false;
             else if (arg is "--auto-chest") autoOpenChests = true;
+            else if (arg is "--no-auto-promo") autoGrantPromos = false;
+            else if (arg is "--auto-promo") autoGrantPromos = true;
+            else if (arg is "--no-auto-exchange") autoExchangeDuplicates = false;
+            else if (arg is "--auto-exchange") autoExchangeDuplicates = true;
+            else if (arg is "--no-auto-pawpass") autoClaimPawPass = false;
+            else if (arg is "--auto-pawpass") autoClaimPawPass = true;
             else if (arg is "-p" or "--path")
             {
                 if (i + 1 < args.Length)
@@ -122,14 +132,17 @@ class Program
             return 1;
         }
 
-        bool isPatched = PatcherCore.CheckIfPatched(assemblyPath);
-        bool hasAutoChest = isPatched && PatcherCore.CheckAutoChestPatched(assemblyPath);
+        var status = PatcherCore.GetPatchStatus(assemblyPath);
+        var options = new PatchOptions(autoOpenChests, autoGrantPromos, autoExchangeDuplicates, autoClaimPawPass);
 
         if (isStatusCheck)
         {
             Console.WriteLine();
-            logCli($"[STATUS] Сборка: {(isPatched ? "ПРОПАТЧЕНА (все скины, экипировка и PawPass разблокированы)" : "ОРИГИНАЛЬНАЯ / ЧИСТАЯ")}");
-            logCli($"[STATUS] Авто-открытие сундуков 24/7: {(hasAutoChest ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
+            logCli($"[STATUS] Сборка: {(status.IsPatched ? "ПРОПАТЧЕНА (все скины, экипировка и PawPass разблокированы)" : "ОРИГИНАЛЬНАЯ / ЧИСТАЯ")}");
+            logCli($"[STATUS] Авто-открытие сундуков 24/7: {(status.AutoOpenChests ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
+            logCli($"[STATUS] Авто-выдача промо-предметов Steam: {(status.AutoGrantPromos ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
+            logCli($"[STATUS] Авто-крафт дубликатов (10 -> выше): {(status.AutoExchangeDuplicates ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
+            logCli($"[STATUS] Авто-сбор наград PawPass: {(status.AutoClaimPawPass ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
             bool hookInstalled = SteamIntegration.IsSteamHookInstalled();
             logCli($"[STATUS] Steam Launch Hook: {(hookInstalled ? "АКТИВЕН" : "НЕ АКТИВЕН")}");
             return 0;
@@ -150,21 +163,20 @@ class Program
             };
 
             logCli("[*] Запуск в режиме защиты от обновлений Steam (нажмите Ctrl+C для выхода)...");
-            PatcherCore.StartWatcher(assemblyPath, logCli, cts.Token, autoOpenChests);
+            PatcherCore.StartWatcher(assemblyPath, logCli, cts.Token, options);
             return 0;
         }
 
-        // Default CLI action: Apply patch
-        if (isPatched)
+        if (status.IsPatched)
         {
-            logCli("[!] Сборка уже пропатчена. Применяем актуальное обновление патчей...");
+            logCli("[!] Сборка уже пропатчена. Применяем актуальную конфигурацию модулей...");
         }
 
-        bool success = PatcherCore.ApplyPatch(assemblyPath, logCli, autoOpenChests);
+        bool success = PatcherCore.ApplyPatch(assemblyPath, logCli, options);
         if (success)
         {
             Console.WriteLine();
-            logCli($"[V] Патч успешно применён! Все скины, PawPass{(autoOpenChests ? " и авто-открытие сундуков 24/7" : "")} активны.");
+            logCli($"[V] Патч успешно применён! Активно фоновых модулей: {PatcherCore.GetPatchStatus(assemblyPath).EnabledAutomationsCount}/4.");
             return 0;
         }
 
@@ -177,7 +189,7 @@ class Program
         Console.WriteLine(@"
 =====================================================
             Bongo Cat Assembly Patcher               
-       Skins, Cosmetics & PawPass Unlock             
+        Skins, Cosmetics & Steam Automations         
 =====================================================
 ");
         Console.ResetColor();
@@ -195,14 +207,18 @@ class Program
         Console.WriteLine("  --install-steam-hook      Привязать запуск через утилиту в Steam");
         Console.WriteLine("  --remove-steam-hook       Удалить привязку из Steam");
         Console.WriteLine("  -p, --path <путь>         Указать путь к папке игры или к Assembly-CSharp.dll");
-        Console.WriteLine("  -s, --status              Проверить статус сборки и хука Steam");
+        Console.WriteLine("  -s, --status              Проверить статус сборки и модулей автоматизации");
         Console.WriteLine("  -r, --restore             Восстановить оригинальную сборку из резервной копии");
         Console.WriteLine("  -w, --watch               Запустить Steam Update Guardian (мониторинг)");
-        Console.WriteLine("  --no-auto-chest           Не включать авто-открытие сундуков при патчинге");
+        Console.WriteLine("  --no-auto-chest           Отключить авто-открытие сундуков 24/7");
+        Console.WriteLine("  --no-auto-promo           Отключить авто-выдачу секретных промо-предметов Steam");
+        Console.WriteLine("  --no-auto-exchange        Отключить авто-крафт дубликатов (10 -> редкость выше)");
+        Console.WriteLine("  --no-auto-pawpass         Отключить авто-сбор достигнутых наград PawPass");
         Console.WriteLine("  -h, --help                Показать эту справку");
         Console.WriteLine();
         Console.WriteLine("Примеры:");
         Console.WriteLine("  BongoCatPatcher --launch              # Запустить игру");
+        Console.WriteLine("  BongoCatPatcher --cli                 # Применить полный патч (все 4 авто-модуля)");
         Console.WriteLine("  BongoCatPatcher --cli --restore       # Восстановить оригинальную сборку");
         Console.WriteLine("  BongoCatPatcher --cli --status        # Проверить статус сборки");
     }

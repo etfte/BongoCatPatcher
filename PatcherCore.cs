@@ -12,6 +12,26 @@ using Mono.Cecil.Rocks;
 
 namespace BongoCatPatcher;
 
+public record PatchOptions(
+    bool AutoOpenChests = true,
+    bool AutoGrantPromos = true,
+    bool AutoExchangeDuplicates = true,
+    bool AutoClaimPawPass = true);
+
+public record PatchStatus(
+    bool IsPatched,
+    bool AutoOpenChests,
+    bool AutoGrantPromos,
+    bool AutoExchangeDuplicates,
+    bool AutoClaimPawPass)
+{
+    public int EnabledAutomationsCount =>
+        (AutoOpenChests ? 1 : 0) +
+        (AutoGrantPromos ? 1 : 0) +
+        (AutoExchangeDuplicates ? 1 : 0) +
+        (AutoClaimPawPass ? 1 : 0);
+}
+
 public static class PatcherCore
 {
     public static string? ResolveGameExePath(string? customPath = null, Action<string>? log = null)
@@ -151,45 +171,53 @@ public static class PatcherCore
         return folders.ToList();
     }
 
-    public static bool CheckIfPatched(string assemblyPath)
+    public static PatchStatus GetPatchStatus(string assemblyPath)
     {
         try
         {
+            if (!File.Exists(assemblyPath))
+                return new PatchStatus(false, false, false, false, false);
+
             string managedDir = Path.GetDirectoryName(assemblyPath)!;
             using var resolver = new DefaultAssemblyResolver();
             resolver.AddSearchDirectory(managedDir);
 
             using var asm = AssemblyDefinition.ReadAssembly(assemblyPath, new ReaderParameters { AssemblyResolver = resolver });
-            var type = asm.MainModule.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamItemRuntime");
-            var isOwned = type?.Methods.FirstOrDefault(m => m.Name == "get_IsOwned");
-            if (isOwned == null || isOwned.Body.Instructions.Count < 2) return false;
+            var module = asm.MainModule;
 
-            return isOwned.Body.Instructions[0].OpCode == OpCodes.Ldc_I4_1 &&
-                   isOwned.Body.Instructions[1].OpCode == OpCodes.Ret;
+            var runtimeType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamItemRuntime");
+            var isOwned = runtimeType?.Methods.FirstOrDefault(m => m.Name == "get_IsOwned");
+            bool isPatched = isOwned != null &&
+                             isOwned.Body.Instructions.Count >= 2 &&
+                             isOwned.Body.Instructions[0].OpCode == OpCodes.Ldc_I4_1 &&
+                             isOwned.Body.Instructions[1].OpCode == OpCodes.Ret;
+
+            if (!isPatched)
+                return new PatchStatus(false, false, false, false, false);
+
+            var shopType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.Shop");
+            var promoType = module.Types.FirstOrDefault(t => t.FullName == "Steam.PromoItemChecker");
+            var exchangeType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.ItemExchange");
+            var pawPassType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.PawPass.PawPassManager");
+
+            bool autoChest = shopType?.Methods.Any(m => m.Name == "TryAutoOpenChest") == true;
+            bool autoPromo = promoType?.Methods.Any(m => m.Name == "TryAutoGrantPromos") == true;
+            bool autoExchange = exchangeType?.Methods.Any(m => m.Name == "TryAutoExchangeDuplicates") == true;
+            bool autoPawPass = pawPassType?.Methods.Any(m => m.Name == "TryAutoClaimPawPass") == true;
+
+            return new PatchStatus(true, autoChest, autoPromo, autoExchange, autoPawPass);
         }
         catch
         {
-            return false;
+            return new PatchStatus(false, false, false, false, false);
         }
     }
 
-    public static bool CheckAutoChestPatched(string assemblyPath)
-    {
-        try
-        {
-            string managedDir = Path.GetDirectoryName(assemblyPath)!;
-            using var resolver = new DefaultAssemblyResolver();
-            resolver.AddSearchDirectory(managedDir);
-
-            using var asm = AssemblyDefinition.ReadAssembly(assemblyPath, new ReaderParameters { AssemblyResolver = resolver });
-            var shopType = asm.MainModule.Types.FirstOrDefault(t => t.FullName == "BongoCat.Shop");
-            return shopType?.Methods.Any(m => m.Name == "TryAutoOpenChest") == true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    public static bool CheckIfPatched(string assemblyPath) => GetPatchStatus(assemblyPath).IsPatched;
+    public static bool CheckAutoChestPatched(string assemblyPath) => GetPatchStatus(assemblyPath).AutoOpenChests;
+    public static bool CheckAutoPromoPatched(string assemblyPath) => GetPatchStatus(assemblyPath).AutoGrantPromos;
+    public static bool CheckAutoExchangePatched(string assemblyPath) => GetPatchStatus(assemblyPath).AutoExchangeDuplicates;
+    public static bool CheckAutoPawPassPatched(string assemblyPath) => GetPatchStatus(assemblyPath).AutoClaimPawPass;
 
     private static Guid? ReadModuleMvid(string dllPath)
     {
@@ -216,7 +244,6 @@ public static class PatcherCore
             Path.Combine(managedDir, "Assembly-CSharp.dll.bak")
         };
 
-        // Также учитываем версионные чистые бэкапы (Assembly-CSharp.dll.*.clean.bak)
         var versionedBackups = Directory.Exists(managedDir)
             ? Directory.GetFiles(managedDir, "Assembly-CSharp.dll.*.clean.bak")
             : Array.Empty<string>();
@@ -245,8 +272,10 @@ public static class PatcherCore
         }
     }
 
-    public static bool ApplyPatch(string assemblyPath, Action<string>? log = null, bool autoOpenChests = true)
+    public static bool ApplyPatch(string assemblyPath, Action<string>? log = null, PatchOptions? options = null)
     {
+        options ??= new PatchOptions();
+
         string managedDir = Path.GetDirectoryName(assemblyPath)!;
         string backupPath = Path.Combine(managedDir, "Assembly-CSharp.dll.bak");
         string cleanBackupPath = Path.Combine(managedDir, "Assembly-CSharp.dll.clean.bak");
@@ -256,7 +285,6 @@ public static class PatcherCore
 
         if (!alreadyPatched)
         {
-            // Текущая сборка на диске — чистый официальный оригинал актуальной версии Steam
             try
             {
                 File.Copy(assemblyPath, backupPath, overwrite: true);
@@ -270,8 +298,6 @@ public static class PatcherCore
         }
         else if (currentMvid != null)
         {
-            // Если сборка уже пропатчена, накатываем поверх чистого оригинала ТОЙ ЖЕ версии (по MVID),
-            // чтобы переключение опций (например, вкл/выкл авто-сундуков) работало чисто и обратимо
             var allCleanCandidates = new[] { cleanBackupPath, backupPath }
                 .Concat(Directory.GetFiles(managedDir, "Assembly-CSharp.dll.*.clean.bak"));
 
@@ -322,7 +348,6 @@ public static class PatcherCore
                 log?.Invoke("  [+] SteamItemRuntime.IsHiddenInInventory -> false (ничего не скрыто)");
             }
 
-            // Инициализация IsNew = false в конструкторе, чтобы открытые скины не считались новыми
             var ctor = steamItemRuntime.Methods.FirstOrDefault(m => m.Name == ".ctor");
             if (ctor != null)
             {
@@ -464,19 +489,34 @@ public static class PatcherCore
         }
 
         // 8. Авто-открытие таймерных сундуков в фоне (Auto-Chest Farm 24/7)
-        if (autoOpenChests)
+        if (options.AutoOpenChests)
         {
             PatchAutoOpenChests(module, resolver, log);
         }
 
-        // Без накрутки монет (оригинальный баланс остаётся нетронутым)
+        // 9. Авто-выдача секретных промо-предметов и скрытых кодов лобби в Steam Inventory
+        if (options.AutoGrantPromos)
+        {
+            PatchAutoGrantPromos(module, resolver, log);
+        }
+
+        // 10. Авто-крафт реальных дубликатов (10 лишних -> редкость выше)
+        if (options.AutoExchangeDuplicates)
+        {
+            PatchAutoExchangeDuplicates(module, resolver, log);
+        }
+
+        // 11. Авто-сбор достигнутых наград сезона PawPass в фоне
+        if (options.AutoClaimPawPass)
+        {
+            PatchAutoClaimPawPass(module, resolver, log);
+        }
 
         try
         {
             assembly.Write();
             log?.Invoke("[V] Сборка Assembly-CSharp.dll успешно сохранена!");
 
-            // Prepare Mods/Skins directory
             EnsureModsDirectory(assemblyPath, log);
 
             return true;
@@ -486,6 +526,166 @@ public static class PatcherCore
             log?.Invoke($"[-] Ошибка сохранения сборки: {ex.Message}");
             return false;
         }
+    }
+
+    private static void EnsurePublic(TypeDefinition? type)
+    {
+        if (type == null) return;
+        if (type.IsNested)
+        {
+            EnsurePublic(type.DeclaringType);
+            type.IsNestedPublic = true;
+        }
+        else
+        {
+            type.IsPublic = true;
+        }
+    }
+
+    private static void EnsurePublic(FieldDefinition? field)
+    {
+        if (field == null) return;
+        EnsurePublic(field.DeclaringType);
+        if (field.IsPublic) return;
+        if (!field.IsStatic)
+        {
+            throw new InvalidOperationException(
+                $"Нельзя делать публичным нестатическое приватное поле {field.FullName}: это нарушит бинарную сериализацию сцен Unity (level0). Используйте метод-геттер.");
+        }
+        field.IsPublic = true;
+    }
+
+    private static MethodDefinition EnsureFieldGetter(TypeDefinition declaringType, FieldDefinition field, string getterName)
+    {
+        EnsurePublic(declaringType);
+        var existing = declaringType.Methods.FirstOrDefault(m => m.Name == getterName && m.Parameters.Count == 0);
+        if (existing != null) return existing;
+
+        var getter = new MethodDefinition(
+            getterName,
+            MethodAttributes.Public | MethodAttributes.HideBySig,
+            field.FieldType);
+        var il = getter.Body.GetILProcessor();
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldfld, field);
+        il.Emit(OpCodes.Ret);
+        declaringType.Methods.Add(getter);
+        return getter;
+    }
+
+    private static void EnsurePublic(MethodDefinition? method)
+    {
+        if (method == null) return;
+        EnsurePublic(method.DeclaringType);
+        method.IsPublic = true;
+    }
+
+    private static MethodReference MakeHostInstanceGeneric(ModuleDefinition module, MethodDefinition openMethodDef, params TypeReference[] typeArgs)
+    {
+        var openTypeRef = module.ImportReference(openMethodDef.DeclaringType);
+        var git = new GenericInstanceType(openTypeRef);
+        foreach (var arg in typeArgs)
+        {
+            git.GenericArguments.Add(arg);
+        }
+
+        TypeReference retType = openMethodDef.ReturnType is GenericParameter gpRet && gpRet.Type == GenericParameterType.Type
+            ? openTypeRef.GenericParameters[gpRet.Position]
+            : module.ImportReference(openMethodDef.ReturnType);
+
+        var methodRef = new MethodReference(openMethodDef.Name, retType, git)
+        {
+            HasThis = openMethodDef.HasThis,
+            ExplicitThis = openMethodDef.ExplicitThis,
+            CallingConvention = openMethodDef.CallingConvention
+        };
+
+        foreach (var p in openMethodDef.Parameters)
+        {
+            TypeReference pType = p.ParameterType is GenericParameter gp && gp.Type == GenericParameterType.Type
+                ? openTypeRef.GenericParameters[gp.Position]
+                : module.ImportReference(p.ParameterType);
+            methodRef.Parameters.Add(new ParameterDefinition(p.Name, p.Attributes, pType));
+        }
+
+        return methodRef;
+    }
+
+    private static MethodDefinition? EnsureBackgroundScheduler(ModuleDefinition module)
+    {
+        var shopType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.Shop");
+        var isEmoteShopField = shopType?.Fields.FirstOrDefault(f => f.Name == "_isEmoteShop");
+        if (shopType == null || isEmoteShopField == null) return null;
+
+        EnsurePublic(shopType);
+
+        var dispatcher = shopType.Methods.FirstOrDefault(m => m.Name == "RunBackgroundAutomations");
+        if (dispatcher == null)
+        {
+            dispatcher = new MethodDefinition(
+                "RunBackgroundAutomations",
+                MethodAttributes.Public | MethodAttributes.HideBySig,
+                module.TypeSystem.Void);
+
+            var il = dispatcher.Body.GetILProcessor();
+            var finalRet = il.Create(OpCodes.Ret);
+            var earlyRet = il.Create(OpCodes.Ret);
+
+            // Выполняем строго 1 раз в секунду только на главном экземпляре Shop.NormalShop (!_isEmoteShop)
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, isEmoteShopField);
+            il.Emit(OpCodes.Brfalse, finalRet);
+            il.Append(earlyRet);
+            il.Append(finalRet);
+
+            dispatcher.Body.OptimizeMacros();
+            shopType.Methods.Add(dispatcher);
+        }
+
+        var timerStateMachine = shopType.NestedTypes.FirstOrDefault(nt => nt.Name.StartsWith("<TimerUpdate>d__"));
+        var moveNext = timerStateMachine?.Methods.FirstOrDefault(m => m.Name == "MoveNext");
+        var stateThisField = timerStateMachine?.Fields.FirstOrDefault(f => f.Name == "<>4__this");
+
+        if (moveNext?.HasBody == true && stateThisField != null &&
+            !moveNext.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("RunBackgroundAutomations") == true))
+        {
+            var yieldTrueLoad = moveNext.Body.Instructions.LastOrDefault(i =>
+                i.OpCode == OpCodes.Ldc_I4_1 && i.Next?.OpCode == OpCodes.Ret);
+            if (yieldTrueLoad != null)
+            {
+                moveNext.Body.SimplifyMacros();
+                var ilTimer = moveNext.Body.GetILProcessor();
+                ilTimer.InsertBefore(yieldTrueLoad, ilTimer.Create(OpCodes.Ldarg_0));
+                ilTimer.InsertBefore(yieldTrueLoad, ilTimer.Create(OpCodes.Ldfld, stateThisField));
+                ilTimer.InsertBefore(yieldTrueLoad, ilTimer.Create(OpCodes.Callvirt, dispatcher));
+                moveNext.Body.OptimizeMacros();
+            }
+        }
+
+        return dispatcher;
+    }
+
+    private static void RegisterScheduledCall(MethodDefinition dispatcher, MethodDefinition staticTarget)
+    {
+        if (dispatcher.Body.Instructions.Any(i => i.Operand is MethodReference mr && mr.Name == staticTarget.Name))
+            return;
+
+        dispatcher.Body.SimplifyMacros();
+        var il = dispatcher.Body.GetILProcessor();
+        var finalRet = dispatcher.Body.Instructions.Last(i => i.OpCode == OpCodes.Ret);
+        var callInst = il.Create(OpCodes.Call, staticTarget);
+
+        // Перенаправляем переходы, указывавшие на финальный ret, на добавляемый вызов (если это первый вызов после проверки !_isEmoteShop)
+        foreach (var inst in dispatcher.Body.Instructions)
+        {
+            if (inst.Operand == finalRet && inst.OpCode == OpCodes.Brfalse)
+            {
+                inst.Operand = callInst;
+            }
+        }
+
+        il.InsertBefore(finalRet, callInst);
+        dispatcher.Body.OptimizeMacros();
     }
 
     private static void PatchReturnBool(MethodDefinition method, bool returnValue)
@@ -546,7 +746,7 @@ public static class PatcherCore
         var isNewInst = method.Body.Instructions.FirstOrDefault(i => i.OpCode == OpCodes.Ldfld && i.Operand?.ToString()?.Contains("IsNew") == true);
         if (isNewInst?.Previous?.Previous != null)
         {
-            var start = isNewInst.Previous.Previous; // ldarg.0
+            var start = isNewInst.Previous.Previous;
             var curr = isNewInst;
             while (curr != null && curr.OpCode != OpCodes.Stloc_0)
             {
@@ -665,7 +865,8 @@ public static class PatcherCore
         var normalShopField = shopType.Fields.FirstOrDefault(f => f.Name == "NormalShop" && f.IsStatic);
         if (normalShopField != null && chestExchangerType.Methods.All(m => m.Name != "GetSafeRunner"))
         {
-            normalShopField.IsPublic = true;
+            EnsurePublic(normalShopField);
+            EnsurePublic(chestExchangerType);
 
             var getSafeRunner = new MethodDefinition(
                 "GetSafeRunner",
@@ -697,7 +898,6 @@ public static class PatcherCore
             getSafeRunner.Body.OptimizeMacros();
             chestExchangerType.Methods.Add(getSafeRunner);
 
-            // Патчим OpenChest: замена первого ldarg.0 (хост StartCoroutine) на GetSafeRunner(this)
             var openChest = chestExchangerType.Methods.FirstOrDefault(m => m.Name == "OpenChest");
             if (openChest?.HasBody == true && openChest.Body.Instructions.Count >= 2 &&
                 openChest.Body.Instructions[0].OpCode == OpCodes.Ldarg_0 &&
@@ -709,7 +909,6 @@ public static class PatcherCore
                 openChest.Body.OptimizeMacros();
             }
 
-            // Патчим повторную попытку (retry) в DisplayClass ExchangeWhenReady
             foreach (var nested in chestExchangerType.NestedTypes)
             {
                 foreach (var nm in nested.Methods.Where(m => m.HasBody))
@@ -719,7 +918,6 @@ public static class PatcherCore
                         i.Operand?.ToString()?.Contains("StartCoroutine") == true);
                     if (startCoroInst == null) continue;
 
-                    // Ищем первую пару ldarg.0; ldfld <>4__this перед вызовом ExchangeWhenReady
                     var firstThisFld = nm.Body.Instructions.FirstOrDefault(i =>
                         i.OpCode == OpCodes.Ldfld &&
                         i.Operand is FieldReference fr &&
@@ -736,7 +934,7 @@ public static class PatcherCore
             }
         }
 
-        // B. Защита Vfx.PricePaid.Animate(int) при авто-скрытии счётчика (AutoHideCounter / GamingMode)
+        // B. Защита Vfx.PricePaid.Animate(int) при авто-скрытии счётчика
         var pricePaidType = module.Types.FirstOrDefault(t => t.FullName == "Vfx.PricePaid");
         var animateInt = pricePaidType?.Methods.FirstOrDefault(m => m.Name == "Animate" && m.Parameters.Count == 1);
         if (animateInt?.HasBody == true && !animateInt.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("get_isActiveAndEnabled") == true))
@@ -751,7 +949,7 @@ public static class PatcherCore
             animateInt.Body.OptimizeMacros();
         }
 
-        // C. Подавление модального окна ошибки Steam в фоне (!Application.isFocused), так как игра сама делает ретрай через 60 сек
+        // C. Подавление модального окна ошибки Steam в фоне (!Application.isFocused)
         var setSuccessVisuals = shopType.Methods.FirstOrDefault(m => m.Name == "SetSuccessVisuals");
         if (setSuccessVisuals?.HasBody == true && !setSuccessVisuals.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("get_isFocused") == true))
         {
@@ -768,7 +966,7 @@ public static class PatcherCore
             }
         }
 
-        // D. Инъекция метода Shop.TryAutoOpenChest() и подключение к ежесекундному таймеру и триггеру тапов
+        // D. Инъекция метода Shop.TryAutoOpenChest()
         var settingsInstanceField = settingsManagerType.Fields.FirstOrDefault(f => f.Name == "Instance" && f.IsStatic);
         var openingChestField = shopType.Fields.FirstOrDefault(f => f.Name == "_openingChest");
         var isExchangingField = chestExchangerType.Fields.FirstOrDefault(f => f.Name == "IsExchanging" && f.IsStatic);
@@ -784,12 +982,12 @@ public static class PatcherCore
             return;
         }
 
-        // Открываем доступ ко всем межклассовым полям и методам для CLR верификации без FieldAccessException/MethodAccessException
-        settingsInstanceField.IsPublic = true;
-        isExchangingField.IsPublic = true;
-        waitingForServerField.IsPublic = true;
-        canGetShownChestMethod.IsPublic = true;
-        buyMethod.IsPublic = true;
+        EnsurePublic(settingsInstanceField);
+        EnsurePublic(isExchangingField);
+        EnsurePublic(canGetShownChestMethod);
+        EnsurePublic(buyMethod);
+        EnsurePublic(shopType);
+        var getWaitingForServerMethod = EnsureFieldGetter(shopItemType, waitingForServerField, "GetWaitingForServer");
 
         var tryAutoMethod = shopType.Methods.FirstOrDefault(m => m.Name == "TryAutoOpenChest");
         if (tryAutoMethod == null)
@@ -802,21 +1000,17 @@ public static class PatcherCore
             var il = tryAutoMethod.Body.GetILProcessor();
             var retInst = il.Create(OpCodes.Ret);
 
-            // 1. SettingsManager.Instance != null
             il.Emit(OpCodes.Ldsfld, settingsInstanceField);
             il.Emit(OpCodes.Call, opImplicitRef);
             il.Emit(OpCodes.Brfalse, retInst);
 
-            // 2. !this._openingChest
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldfld, openingChestField);
             il.Emit(OpCodes.Brtrue, retInst);
 
-            // 3. !ChestExchanger.IsExchanging (защита от одновременного обмена двух сундуков)
             il.Emit(OpCodes.Ldsfld, isExchangingField);
             il.Emit(OpCodes.Brtrue, retInst);
 
-            // 4. this._shopItem != null && !this._shopItem._waitingForServer
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldfld, shopItemField);
             il.Emit(OpCodes.Call, opImplicitRef);
@@ -824,15 +1018,13 @@ public static class PatcherCore
 
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldfld, shopItemField);
-            il.Emit(OpCodes.Ldfld, waitingForServerField);
+            il.Emit(OpCodes.Callvirt, getWaitingForServerMethod);
             il.Emit(OpCodes.Brtrue, retInst);
 
-            // 5. this.CanGetShownChest (ChestIsReady && CanAffordChest && включен тип сундука в настройках)
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Call, canGetShownChestMethod);
             il.Emit(OpCodes.Brfalse, retInst);
 
-            // 6. Покупка и открытие сундука
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldfld, shopItemField);
             il.Emit(OpCodes.Callvirt, buyMethod);
@@ -842,14 +1034,12 @@ public static class PatcherCore
             shopType.Methods.Add(tryAutoMethod);
         }
 
-        // Хук 1: Ежесекундная проверка в корутине Shop.<TimerUpdate>d__::MoveNext() перед yield return true
         var timerStateMachine = shopType.NestedTypes.FirstOrDefault(nt => nt.Name.StartsWith("<TimerUpdate>d__"));
         var moveNext = timerStateMachine?.Methods.FirstOrDefault(m => m.Name == "MoveNext");
         var stateThisField = timerStateMachine?.Fields.FirstOrDefault(f => f.Name == "<>4__this");
         if (moveNext?.HasBody == true && stateThisField != null &&
             !moveNext.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("TryAutoOpenChest") == true))
         {
-            // Ищем финальную пару ldc.i4.1; ret сразу после записи <>1__state = 1 (WaitForSecondsRealtime)
             var yieldTrueLoad = moveNext.Body.Instructions.LastOrDefault(i =>
                 i.OpCode == OpCodes.Ldc_I4_1 && i.Next?.OpCode == OpCodes.Ret);
             if (yieldTrueLoad != null)
@@ -863,7 +1053,6 @@ public static class PatcherCore
             }
         }
 
-        // Хук 2: Мгновенная реакция в ShopItem.CheckAffordable() при достижении нужного числа тапов
         var checkAffordable = shopItemType.Methods.FirstOrDefault(m => m.Name == "CheckAffordable");
         var itemShopField = shopItemType.Fields.FirstOrDefault(f => f.Name == "_shop");
         if (checkAffordable?.HasBody == true && itemShopField != null &&
@@ -884,8 +1073,1532 @@ public static class PatcherCore
         log?.Invoke("  [+] Shop.TryAutoOpenChest -> авто-открытие таймерных сундуков в фоне 24/7 активно");
     }
 
-    public static void StartWatcher(string assemblyPath, Action<string> log, CancellationToken cancellationToken, bool autoOpenChests = true)
+    private static void PatchAutoGrantPromos(ModuleDefinition module, DefaultAssemblyResolver resolver, Action<string>? log)
     {
+        var dispatcher = EnsureBackgroundScheduler(module);
+        var promoCheckerType = module.Types.FirstOrDefault(t => t.FullName == "Steam.PromoItemChecker");
+        var grantPromoCompType = module.Types.FirstOrDefault(t => t.FullName == "Steam.GrantPromoItem");
+        var eventBannerType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.EventBanner");
+        var lobbyRefType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.Multiplayer.SpecialLobbyCodeReferencer");
+        var lobbyCodeType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.Multiplayer.SpecialLobbyCode");
+        var steamItemBaseType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamJsonParser.SteamItemBase");
+        var steamIdRefType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamItemIdReference");
+        var steamItemRuntimeType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamItemRuntime");
+        var catInventoryType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.CatInventory");
+        var steamGameType = module.Types.FirstOrDefault(t => t.FullName == "SteamTools.Game");
+        var gameInventoryType = steamGameType?.NestedTypes.FirstOrDefault(nt => nt.Name == "Inventory");
+
+        if (dispatcher == null || promoCheckerType == null || grantPromoCompType == null || eventBannerType == null ||
+            lobbyRefType == null || lobbyCodeType == null || steamItemBaseType == null || steamIdRefType == null ||
+            steamItemRuntimeType == null || catInventoryType == null || gameInventoryType == null)
+        {
+            log?.Invoke("  [-] Не найдены классы промо-предметов, пропуск Auto-Promo.");
+            return;
+        }
+
+        var coreAsm = resolver.Resolve(new AssemblyNameReference("UnityEngine.CoreModule", new Version(0, 0, 0, 0)));
+        var mscorlibAsm = resolver.Resolve(new AssemblyNameReference("mscorlib", new Version(4, 0, 0, 0)));
+        var heathenAsm = resolver.Resolve(new AssemblyNameReference("Heathen.Steamworks", new Version(0, 0, 0, 0)));
+
+        var uObjectType = coreAsm.MainModule.Types.First(t => t.FullName == "UnityEngine.Object");
+        var behaviourType = coreAsm.MainModule.Types.First(t => t.FullName == "UnityEngine.Behaviour");
+        var resourcesType = coreAsm.MainModule.Types.First(t => t.FullName == "UnityEngine.Resources");
+        var sysType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Type");
+        var exceptionType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Exception");
+        var openListType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Collections.Generic.List`1");
+        var itemDataType = heathenAsm.MainModule.Types.First(t => t.FullName == "Heathen.SteamworksIntegration.ItemData");
+
+        var opImplicitRef = module.ImportReference(uObjectType.Methods.First(m => m.Name == "op_Implicit" && m.Parameters.Count == 1));
+        var isActiveAndEnabledRef = module.ImportReference(behaviourType.Methods.First(m => m.Name == "get_isActiveAndEnabled" && m.Parameters.Count == 0));
+        var findObjectsAllRef = module.ImportReference(resourcesType.Methods.First(m => m.Name == "FindObjectsOfTypeAll" && !m.HasGenericParameters && m.Parameters.Count == 1));
+        var getTypeFromHandleRef = module.ImportReference(sysType.Methods.First(m => m.Name == "GetTypeFromHandle" && m.Parameters.Count == 1));
+        var exceptionRef = module.ImportReference(exceptionType);
+        var uObjectArrayRef = new ArrayType(module.ImportReference(uObjectType));
+
+        var itemDataRef = module.ImportReference(itemDataType);
+        var itemDataIdFieldRef = module.ImportReference(itemDataType.Fields.First(f => f.Name == "id"));
+        var getTotalQuantityRef = module.ImportReference(itemDataType.Methods.First(m => m.Name == "GetTotalQuantity" && m.Parameters.Count == 0));
+
+        // List<int>
+        var listIntType = new GenericInstanceType(module.ImportReference(openListType));
+        listIntType.GenericArguments.Add(module.TypeSystem.Int32);
+        var listIntCtorRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == ".ctor" && m.Parameters.Count == 0), module.TypeSystem.Int32);
+        var listIntContainsRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == "Contains" && m.Parameters.Count == 1), module.TypeSystem.Int32);
+        var listIntAddRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == "Add" && m.Parameters.Count == 1), module.TypeSystem.Int32);
+
+        // List<SteamItemBase>
+        var listItemBaseType = new GenericInstanceType(module.ImportReference(openListType));
+        listItemBaseType.GenericArguments.Add(steamItemBaseType);
+        var listItemBaseCountRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == "get_Count"), steamItemBaseType);
+        var listItemBaseGetRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == "get_Item"), steamItemBaseType);
+
+        // List<SpecialLobbyCode>
+        var listLobbyCodeType = new GenericInstanceType(module.ImportReference(openListType));
+        listLobbyCodeType.GenericArguments.Add(lobbyCodeType);
+        var listLobbyCodeCountRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == "get_Count"), lobbyCodeType);
+        var listLobbyCodeGetRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == "get_Item"), lobbyCodeType);
+
+        // Поля и методы целевых классов
+        var promoInstanceField = promoCheckerType.Fields.FirstOrDefault(f => f.Name == "Instance" && f.IsStatic);
+        var grantPromoItemMethod = promoCheckerType.Methods.FirstOrDefault(m => m.Name == "GrantPromoItem" && m.Parameters.Count == 2);
+        var idRefInstField = steamIdRefType.Fields.FirstOrDefault(f => f.Name == "Inst" && f.IsStatic);
+        var tryGetItemMethod = steamIdRefType.Methods.FirstOrDefault(m => m.Name == "TryGetItem" && m.Parameters.Count == 2);
+        var runtimeDataField = steamItemRuntimeType.Fields.FirstOrDefault(f => f.Name == "RuntimeData");
+        var catInvInstanceField = catInventoryType.Fields.FirstOrDefault(f => f.Name == "Instance" && f.IsStatic);
+        var catInvInitField = catInventoryType.Fields.FirstOrDefault(f => f.Name == "IsInitialized");
+        var itemToGrantField = grantPromoCompType.Fields.FirstOrDefault(f => f.Name == "_itemToGrant");
+        var ytItemIdField = eventBannerType.Fields.FirstOrDefault(f => f.Name == "_youTubeItemId");
+        var bannerItemsField = eventBannerType.Fields.FirstOrDefault(f => f.Name == "_itemsToGrant");
+        var specialCodesField = lobbyRefType.Fields.FirstOrDefault(f => f.Name == "SpecialLobbyCodes");
+        var codeItemsField = lobbyCodeType.Fields.FirstOrDefault(f => f.Name == "Items");
+        var baseIdField = steamItemBaseType.Fields.FirstOrDefault(f => f.Name == "Id");
+        var headphonesField = gameInventoryType.Fields.FirstOrDefault(f => f.Name == "Headphones" && f.IsStatic);
+        var followerField = gameInventoryType.Fields.FirstOrDefault(f => f.Name == "Follower" && f.IsStatic);
+
+        if (promoInstanceField == null || grantPromoItemMethod == null || idRefInstField == null || tryGetItemMethod == null ||
+            runtimeDataField == null || catInvInstanceField == null || catInvInitField == null || itemToGrantField == null ||
+            ytItemIdField == null || bannerItemsField == null || specialCodesField == null || codeItemsField == null || baseIdField == null)
+        {
+            log?.Invoke("  [-] Не найдены все поля для Auto-Promo.");
+            return;
+        }
+
+        EnsurePublic(promoCheckerType);
+        EnsurePublic(promoInstanceField);
+        EnsurePublic(grantPromoItemMethod);
+        EnsurePublic(idRefInstField);
+        EnsurePublic(tryGetItemMethod);
+        EnsurePublic(runtimeDataField);
+        EnsurePublic(catInvInstanceField);
+        EnsurePublic(catInvInitField);
+        EnsurePublic(grantPromoCompType);
+        EnsurePublic(eventBannerType);
+        EnsurePublic(lobbyRefType);
+        EnsurePublic(specialCodesField);
+        EnsurePublic(lobbyCodeType);
+        EnsurePublic(codeItemsField);
+        EnsurePublic(steamItemBaseType);
+        EnsurePublic(baseIdField);
+        EnsurePublic(headphonesField);
+        EnsurePublic(followerField);
+
+        var getItemToGrantMethod = EnsureFieldGetter(grantPromoCompType, itemToGrantField, "GetPromoItemBasic");
+        var getYtItemIdMethod = EnsureFieldGetter(eventBannerType, ytItemIdField, "GetYouTubePromoId");
+        var getBannerItemsMethod = EnsureFieldGetter(eventBannerType, bannerItemsField, "GetBannerPromoItems");
+
+        var grantedFlagField = promoCheckerType.Fields.FirstOrDefault(f => f.Name == "_autoPromosGranted");
+        if (grantedFlagField == null)
+        {
+            grantedFlagField = new FieldDefinition(
+                "_autoPromosGranted",
+                FieldAttributes.Public | FieldAttributes.Static,
+                module.TypeSystem.Boolean);
+            promoCheckerType.Fields.Add(grantedFlagField);
+        }
+
+        // Helper 1: TryQueuePromoId(int id, List<int> seen, ref float delay)
+        var tryQueueId = promoCheckerType.Methods.FirstOrDefault(m => m.Name == "TryQueuePromoId");
+        if (tryQueueId == null)
+        {
+            tryQueueId = new MethodDefinition(
+                "TryQueuePromoId",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.Void);
+            tryQueueId.Parameters.Add(new ParameterDefinition("id", ParameterAttributes.None, module.TypeSystem.Int32));
+            tryQueueId.Parameters.Add(new ParameterDefinition("seen", ParameterAttributes.None, listIntType));
+            tryQueueId.Parameters.Add(new ParameterDefinition("delay", ParameterAttributes.None, new ByReferenceType(module.TypeSystem.Single)));
+            tryQueueId.Body.InitLocals = true;
+            var vRt = new VariableDefinition(steamItemRuntimeType);
+            tryQueueId.Body.Variables.Add(vRt);
+
+            var il = tryQueueId.Body.GetILProcessor();
+            var retLbl = il.Create(OpCodes.Ret);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ble, retLbl);
+
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Callvirt, listIntContainsRef);
+            il.Emit(OpCodes.Brtrue, retLbl);
+
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Callvirt, listIntAddRef);
+
+            il.Emit(OpCodes.Ldsfld, idRefInstField);
+            il.Emit(OpCodes.Brfalse, retLbl);
+
+            il.Emit(OpCodes.Ldsfld, idRefInstField);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldloca, vRt);
+            il.Emit(OpCodes.Callvirt, tryGetItemMethod);
+            il.Emit(OpCodes.Brfalse, retLbl);
+
+            il.Emit(OpCodes.Ldloc, vRt);
+            il.Emit(OpCodes.Brfalse, retLbl);
+
+            il.Emit(OpCodes.Ldloc, vRt);
+            il.Emit(OpCodes.Ldflda, runtimeDataField);
+            il.Emit(OpCodes.Call, getTotalQuantityRef);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Conv_I8);
+            il.Emit(OpCodes.Bgt, retLbl);
+
+            il.Emit(OpCodes.Ldsfld, promoInstanceField);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_2);
+            il.Emit(OpCodes.Ldind_R4);
+            il.Emit(OpCodes.Callvirt, grantPromoItemMethod);
+
+            il.Emit(OpCodes.Ldarg_2);
+            il.Emit(OpCodes.Ldarg_2);
+            il.Emit(OpCodes.Ldind_R4);
+            il.Emit(OpCodes.Ldc_R4, 2.0f);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stind_R4);
+
+            il.Append(retLbl);
+            tryQueueId.Body.OptimizeMacros();
+            promoCheckerType.Methods.Add(tryQueueId);
+        }
+
+        // Helper 2: TryQueuePromoList(List<SteamItemBase> list, List<int> seen, ref float delay)
+        var tryQueueList = promoCheckerType.Methods.FirstOrDefault(m => m.Name == "TryQueuePromoList");
+        if (tryQueueList == null)
+        {
+            tryQueueList = new MethodDefinition(
+                "TryQueuePromoList",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.Void);
+            tryQueueList.Parameters.Add(new ParameterDefinition("list", ParameterAttributes.None, listItemBaseType));
+            tryQueueList.Parameters.Add(new ParameterDefinition("seen", ParameterAttributes.None, listIntType));
+            tryQueueList.Parameters.Add(new ParameterDefinition("delay", ParameterAttributes.None, new ByReferenceType(module.TypeSystem.Single)));
+            tryQueueList.Body.InitLocals = true;
+            var vIdx = new VariableDefinition(module.TypeSystem.Int32);
+            var vCnt = new VariableDefinition(module.TypeSystem.Int32);
+            var vItem = new VariableDefinition(steamItemBaseType);
+            tryQueueList.Body.Variables.Add(vIdx);
+            tryQueueList.Body.Variables.Add(vCnt);
+            tryQueueList.Body.Variables.Add(vItem);
+
+            var il = tryQueueList.Body.GetILProcessor();
+            var retLbl = il.Create(OpCodes.Ret);
+            var loopBody = il.Create(OpCodes.Ldarg_0);
+            var loopNext = il.Create(OpCodes.Ldloc, vIdx);
+            var loopCond = il.Create(OpCodes.Ldloc, vIdx);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Brfalse, retLbl);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Callvirt, listItemBaseCountRef);
+            il.Emit(OpCodes.Stloc, vCnt);
+
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, vIdx);
+            il.Emit(OpCodes.Br, loopCond);
+
+            il.Append(loopBody);
+            il.Emit(OpCodes.Ldloc, vIdx);
+            il.Emit(OpCodes.Callvirt, listItemBaseGetRef);
+            il.Emit(OpCodes.Stloc, vItem);
+
+            il.Emit(OpCodes.Ldloc, vItem);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, loopNext);
+
+            il.Emit(OpCodes.Ldloc, vItem);
+            il.Emit(OpCodes.Ldfld, baseIdField);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldarg_2);
+            il.Emit(OpCodes.Call, tryQueueId);
+
+            il.Append(loopNext);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, vIdx);
+
+            il.Append(loopCond);
+            il.Emit(OpCodes.Ldloc, vCnt);
+            il.Emit(OpCodes.Blt, loopBody);
+
+            il.Append(retLbl);
+            tryQueueList.Body.OptimizeMacros();
+            promoCheckerType.Methods.Add(tryQueueList);
+        }
+
+        // Main: TryAutoGrantPromos()
+        var mainPromo = promoCheckerType.Methods.FirstOrDefault(m => m.Name == "TryAutoGrantPromos");
+        if (mainPromo == null)
+        {
+            mainPromo = new MethodDefinition(
+                "TryAutoGrantPromos",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.Void);
+            mainPromo.Body.InitLocals = true;
+
+            var vSeen = new VariableDefinition(listIntType);
+            var vDelay = new VariableDefinition(module.TypeSystem.Single);
+            var vItemData = new VariableDefinition(itemDataRef);
+            var vObjs = new VariableDefinition(uObjectArrayRef);
+            var vI = new VariableDefinition(module.TypeSystem.Int32);
+            var vGpi = new VariableDefinition(grantPromoCompType);
+            var vBanner = new VariableDefinition(eventBannerType);
+            var vRefObj = new VariableDefinition(lobbyRefType);
+            var vCodes = new VariableDefinition(listLobbyCodeType);
+            var vJ = new VariableDefinition(module.TypeSystem.Int32);
+            var vCode = new VariableDefinition(lobbyCodeType);
+
+            mainPromo.Body.Variables.Add(vSeen);
+            mainPromo.Body.Variables.Add(vDelay);
+            mainPromo.Body.Variables.Add(vItemData);
+            mainPromo.Body.Variables.Add(vObjs);
+            mainPromo.Body.Variables.Add(vI);
+            mainPromo.Body.Variables.Add(vGpi);
+            mainPromo.Body.Variables.Add(vBanner);
+            mainPromo.Body.Variables.Add(vRefObj);
+            mainPromo.Body.Variables.Add(vCodes);
+            mainPromo.Body.Variables.Add(vJ);
+            mainPromo.Body.Variables.Add(vCode);
+
+            var il = mainPromo.Body.GetILProcessor();
+            var endRet = il.Create(OpCodes.Ret);
+
+            // Быстрые проверки готовности до однократного срабатывания
+            il.Emit(OpCodes.Ldsfld, grantedFlagField);
+            il.Emit(OpCodes.Brtrue, endRet);
+
+            il.Emit(OpCodes.Ldsfld, catInvInstanceField);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, endRet);
+
+            il.Emit(OpCodes.Ldsfld, catInvInstanceField);
+            il.Emit(OpCodes.Ldfld, catInvInitField);
+            il.Emit(OpCodes.Brfalse, endRet);
+
+            il.Emit(OpCodes.Ldsfld, promoInstanceField);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, endRet);
+
+            il.Emit(OpCodes.Ldsfld, promoInstanceField);
+            il.Emit(OpCodes.Callvirt, isActiveAndEnabledRef);
+            il.Emit(OpCodes.Brfalse, endRet);
+
+            il.Emit(OpCodes.Ldsfld, idRefInstField);
+            il.Emit(OpCodes.Brfalse, endRet);
+
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Stsfld, grantedFlagField);
+
+            var tryStart = il.Create(OpCodes.Newobj, listIntCtorRef);
+            il.Append(tryStart);
+            il.Emit(OpCodes.Stloc, vSeen);
+            il.Emit(OpCodes.Ldc_R4, 2.0f);
+            il.Emit(OpCodes.Stloc, vDelay);
+
+            // 1. Статические промо-предметы SteamTools.Game.Inventory (Headphones, Follower)
+            if (headphonesField != null)
+            {
+                il.Emit(OpCodes.Ldsfld, headphonesField);
+                il.Emit(OpCodes.Stloc, vItemData);
+                il.Emit(OpCodes.Ldloca, vItemData);
+                il.Emit(OpCodes.Ldfld, itemDataIdFieldRef);
+                il.Emit(OpCodes.Ldloc, vSeen);
+                il.Emit(OpCodes.Ldloca, vDelay);
+                il.Emit(OpCodes.Call, tryQueueId);
+            }
+            if (followerField != null)
+            {
+                il.Emit(OpCodes.Ldsfld, followerField);
+                il.Emit(OpCodes.Stloc, vItemData);
+                il.Emit(OpCodes.Ldloca, vItemData);
+                il.Emit(OpCodes.Ldfld, itemDataIdFieldRef);
+                il.Emit(OpCodes.Ldloc, vSeen);
+                il.Emit(OpCodes.Ldloca, vDelay);
+                il.Emit(OpCodes.Call, tryQueueId);
+            }
+
+            // 2. Все компоненты Steam.GrantPromoItem (включая скрытые объекты сцены)
+            var afterGpi = il.Create(OpCodes.Ldtoken, eventBannerType);
+            var gpiBody = il.Create(OpCodes.Ldloc, vObjs);
+            var gpiNext = il.Create(OpCodes.Ldloc, vI);
+            var gpiCond = il.Create(OpCodes.Ldloc, vI);
+
+            il.Emit(OpCodes.Ldtoken, grantPromoCompType);
+            il.Emit(OpCodes.Call, getTypeFromHandleRef);
+            il.Emit(OpCodes.Call, findObjectsAllRef);
+            il.Emit(OpCodes.Stloc, vObjs);
+            il.Emit(OpCodes.Ldloc, vObjs);
+            il.Emit(OpCodes.Brfalse, afterGpi);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, vI);
+            il.Emit(OpCodes.Br, gpiCond);
+
+            il.Append(gpiBody);
+            il.Emit(OpCodes.Ldloc, vI);
+            il.Emit(OpCodes.Ldelem_Ref);
+            il.Emit(OpCodes.Isinst, grantPromoCompType);
+            il.Emit(OpCodes.Stloc, vGpi);
+            il.Emit(OpCodes.Ldloc, vGpi);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, gpiNext);
+            il.Emit(OpCodes.Ldloc, vGpi);
+            il.Emit(OpCodes.Callvirt, getItemToGrantMethod);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, gpiNext);
+            il.Emit(OpCodes.Ldloc, vGpi);
+            il.Emit(OpCodes.Callvirt, getItemToGrantMethod);
+            il.Emit(OpCodes.Ldfld, baseIdField);
+            il.Emit(OpCodes.Ldloc, vSeen);
+            il.Emit(OpCodes.Ldloca, vDelay);
+            il.Emit(OpCodes.Call, tryQueueId);
+
+            il.Append(gpiNext);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, vI);
+
+            il.Append(gpiCond);
+            il.Emit(OpCodes.Ldloc, vObjs);
+            il.Emit(OpCodes.Ldlen);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Blt, gpiBody);
+
+            // 3. Все баннеры BongoCat.EventBanner (_youTubeItemId и _itemsToGrant)
+            var afterBanner = il.Create(OpCodes.Ldtoken, lobbyRefType);
+            var banBody = il.Create(OpCodes.Ldloc, vObjs);
+            var banNext = il.Create(OpCodes.Ldloc, vI);
+            var banCond = il.Create(OpCodes.Ldloc, vI);
+
+            il.Append(afterGpi);
+            il.Emit(OpCodes.Call, getTypeFromHandleRef);
+            il.Emit(OpCodes.Call, findObjectsAllRef);
+            il.Emit(OpCodes.Stloc, vObjs);
+            il.Emit(OpCodes.Ldloc, vObjs);
+            il.Emit(OpCodes.Brfalse, afterBanner);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, vI);
+            il.Emit(OpCodes.Br, banCond);
+
+            il.Append(banBody);
+            il.Emit(OpCodes.Ldloc, vI);
+            il.Emit(OpCodes.Ldelem_Ref);
+            il.Emit(OpCodes.Isinst, eventBannerType);
+            il.Emit(OpCodes.Stloc, vBanner);
+            il.Emit(OpCodes.Ldloc, vBanner);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, banNext);
+
+            il.Emit(OpCodes.Ldloc, vBanner);
+            il.Emit(OpCodes.Callvirt, getYtItemIdMethod);
+            il.Emit(OpCodes.Ldloc, vSeen);
+            il.Emit(OpCodes.Ldloca, vDelay);
+            il.Emit(OpCodes.Call, tryQueueId);
+
+            il.Emit(OpCodes.Ldloc, vBanner);
+            il.Emit(OpCodes.Callvirt, getBannerItemsMethod);
+            il.Emit(OpCodes.Ldloc, vSeen);
+            il.Emit(OpCodes.Ldloca, vDelay);
+            il.Emit(OpCodes.Call, tryQueueList);
+
+            il.Append(banNext);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, vI);
+
+            il.Append(banCond);
+            il.Emit(OpCodes.Ldloc, vObjs);
+            il.Emit(OpCodes.Ldlen);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Blt, banBody);
+
+            // 4. Все секретные коды SpecialLobbyCodeReferencer.SpecialLobbyCodes (в обход SHA-хеша)
+            var leaveEnd = il.Create(OpCodes.Leave, endRet);
+            var refBody = il.Create(OpCodes.Ldloc, vObjs);
+            var refNext = il.Create(OpCodes.Ldloc, vI);
+            var refCond = il.Create(OpCodes.Ldloc, vI);
+            var codeBody = il.Create(OpCodes.Ldloc, vCodes);
+            var codeNext = il.Create(OpCodes.Ldloc, vJ);
+            var codeCond = il.Create(OpCodes.Ldloc, vJ);
+
+            il.Append(afterBanner);
+            il.Emit(OpCodes.Call, getTypeFromHandleRef);
+            il.Emit(OpCodes.Call, findObjectsAllRef);
+            il.Emit(OpCodes.Stloc, vObjs);
+            il.Emit(OpCodes.Ldloc, vObjs);
+            il.Emit(OpCodes.Brfalse, leaveEnd);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, vI);
+            il.Emit(OpCodes.Br, refCond);
+
+            il.Append(refBody);
+            il.Emit(OpCodes.Ldloc, vI);
+            il.Emit(OpCodes.Ldelem_Ref);
+            il.Emit(OpCodes.Isinst, lobbyRefType);
+            il.Emit(OpCodes.Stloc, vRefObj);
+            il.Emit(OpCodes.Ldloc, vRefObj);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, refNext);
+
+            il.Emit(OpCodes.Ldloc, vRefObj);
+            il.Emit(OpCodes.Ldfld, specialCodesField);
+            il.Emit(OpCodes.Stloc, vCodes);
+            il.Emit(OpCodes.Ldloc, vCodes);
+            il.Emit(OpCodes.Brfalse, refNext);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, vJ);
+            il.Emit(OpCodes.Br, codeCond);
+
+            il.Append(codeBody);
+            il.Emit(OpCodes.Ldloc, vJ);
+            il.Emit(OpCodes.Callvirt, listLobbyCodeGetRef);
+            il.Emit(OpCodes.Stloc, vCode);
+            il.Emit(OpCodes.Ldloc, vCode);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, codeNext);
+
+            il.Emit(OpCodes.Ldloc, vCode);
+            il.Emit(OpCodes.Ldfld, codeItemsField);
+            il.Emit(OpCodes.Ldloc, vSeen);
+            il.Emit(OpCodes.Ldloca, vDelay);
+            il.Emit(OpCodes.Call, tryQueueList);
+
+            il.Append(codeNext);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, vJ);
+
+            il.Append(codeCond);
+            il.Emit(OpCodes.Ldloc, vCodes);
+            il.Emit(OpCodes.Callvirt, listLobbyCodeCountRef);
+            il.Emit(OpCodes.Blt, codeBody);
+
+            il.Append(refNext);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, vI);
+
+            il.Append(refCond);
+            il.Emit(OpCodes.Ldloc, vObjs);
+            il.Emit(OpCodes.Ldlen);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Blt, refBody);
+
+            il.Append(leaveEnd);
+
+            var catchStart = il.Create(OpCodes.Pop);
+            il.Append(catchStart);
+            var catchLeave = il.Create(OpCodes.Leave, endRet);
+            il.Append(catchLeave);
+
+            il.Append(endRet);
+
+            mainPromo.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Catch)
+            {
+                CatchType = exceptionRef,
+                TryStart = tryStart,
+                TryEnd = catchStart,
+                HandlerStart = catchStart,
+                HandlerEnd = endRet
+            });
+
+            mainPromo.Body.OptimizeMacros();
+            promoCheckerType.Methods.Add(mainPromo);
+        }
+
+        RegisterScheduledCall(dispatcher, mainPromo);
+        log?.Invoke("  [+] PromoItemChecker.TryAutoGrantPromos -> авто-выдача секретных промо-предметов и кодов в Steam");
+    }
+
+    private static void PatchAutoExchangeDuplicates(ModuleDefinition module, DefaultAssemblyResolver resolver, Action<string>? log)
+    {
+        var dispatcher = EnsureBackgroundScheduler(module);
+        var itemExchangeType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.ItemExchange");
+        var catInventoryType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.CatInventory");
+        var tabsType = module.Types.FirstOrDefault(t => t.FullName == "Tabs");
+        var shopType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.Shop");
+        var chestExchangerType = module.Types.FirstOrDefault(t => t.FullName == "Steam.ChestExchanger");
+        var qualityInfoType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamJsonParser.QualityCategoryWithInfo");
+        var exchangeGroupType = itemExchangeType?.NestedTypes.FirstOrDefault(nt => nt.Name == "ExchangeGroup");
+
+        if (dispatcher == null || itemExchangeType == null || catInventoryType == null || tabsType == null ||
+            shopType == null || chestExchangerType == null || qualityInfoType == null || exchangeGroupType == null)
+        {
+            log?.Invoke("  [-] Классы обмена дубликатов не найдены, пропуск Auto-Exchange.");
+            return;
+        }
+
+        var coreAsm = resolver.Resolve(new AssemblyNameReference("UnityEngine.CoreModule", new Version(0, 0, 0, 0)));
+        var mscorlibAsm = resolver.Resolve(new AssemblyNameReference("mscorlib", new Version(4, 0, 0, 0)));
+        var uObjectType = coreAsm.MainModule.Types.First(t => t.FullName == "UnityEngine.Object");
+        var behaviourType = coreAsm.MainModule.Types.First(t => t.FullName == "UnityEngine.Behaviour");
+        var monoBehaviourType = coreAsm.MainModule.Types.First(t => t.FullName == "UnityEngine.MonoBehaviour");
+        var exceptionType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Exception");
+
+        var opImplicitRef = module.ImportReference(uObjectType.Methods.First(m => m.Name == "op_Implicit" && m.Parameters.Count == 1));
+        var isActiveAndEnabledRef = module.ImportReference(behaviourType.Methods.First(m => m.Name == "get_isActiveAndEnabled" && m.Parameters.Count == 0));
+        var monoBehaviourRef = module.ImportReference(monoBehaviourType);
+        var exceptionRef = module.ImportReference(exceptionType);
+
+        var normalShopField = shopType.Fields.FirstOrDefault(f => f.Name == "NormalShop" && f.IsStatic);
+        var catInvInstanceField = catInventoryType.Fields.FirstOrDefault(f => f.Name == "Instance" && f.IsStatic);
+        var catInvInitField = catInventoryType.Fields.FirstOrDefault(f => f.Name == "IsInitialized");
+        var catInvFetchingField = catInventoryType.Fields.FirstOrDefault(f => f.Name == "FetchingItems");
+        var catInvTabsField = catInventoryType.Fields.FirstOrDefault(f => f.Name == "Tabs");
+        var enableAllTabsMethod = tabsType.Methods.FirstOrDefault(m => m.Name == "EnableAllTabs" && m.Parameters.Count == 1);
+        var chestIsExchangingField = chestExchangerType.Fields.FirstOrDefault(f => f.Name == "IsExchanging" && f.IsStatic);
+
+        var exInstanceField = itemExchangeType.Fields.FirstOrDefault(f => f.Name == "Instance" && f.IsStatic);
+        var isVisibleMethod = itemExchangeType.Methods.FirstOrDefault(m => m.Name == "get_IsVisible");
+        var isExchangingField = itemExchangeType.Fields.FirstOrDefault(f => f.Name == "_isExchanging");
+        var hasItemsSlottedMethod = itemExchangeType.Methods.FirstOrDefault(m => m.Name == "get_HasItemsSlotted");
+        var canFillMethod = itemExchangeType.Methods.FirstOrDefault(m => m.Name == "CanFillExchangeWithDuplicates");
+        var curTabIdxField = itemExchangeType.Fields.FirstOrDefault(f => f.Name == "_currentCategoryTabIndex");
+        var slotDuplicatesMethod = itemExchangeType.Methods.FirstOrDefault(m => m.Name == "SlotDuplicates");
+        var possibleExchangesField = itemExchangeType.Fields.FirstOrDefault(f => f.Name == "_possibleExchanges");
+        var tryExchangeMethod = itemExchangeType.Methods.FirstOrDefault(m => m.Name == "TryExchange");
+        var unslotAllMethod = itemExchangeType.Methods.FirstOrDefault(m => m.Name == "UnslotAllItems");
+
+        if (normalShopField == null || catInvInstanceField == null || catInvInitField == null || catInvFetchingField == null ||
+            catInvTabsField == null || enableAllTabsMethod == null || chestIsExchangingField == null || exInstanceField == null ||
+            isVisibleMethod == null || isExchangingField == null || hasItemsSlottedMethod == null || canFillMethod == null ||
+            curTabIdxField == null || slotDuplicatesMethod == null || possibleExchangesField == null ||
+            tryExchangeMethod == null || unslotAllMethod == null)
+        {
+            log?.Invoke("  [-] Не найдены все поля/методы ItemExchange для Auto-Exchange.");
+            return;
+        }
+
+        EnsurePublic(normalShopField);
+        EnsurePublic(catInvInstanceField);
+        EnsurePublic(catInvInitField);
+        EnsurePublic(catInvFetchingField);
+        EnsurePublic(catInvTabsField);
+        EnsurePublic(enableAllTabsMethod);
+        EnsurePublic(chestIsExchangingField);
+        EnsurePublic(itemExchangeType);
+        EnsurePublic(exchangeGroupType);
+        EnsurePublic(qualityInfoType);
+        EnsurePublic(exInstanceField);
+        EnsurePublic(isVisibleMethod);
+        EnsurePublic(hasItemsSlottedMethod);
+        EnsurePublic(canFillMethod);
+        EnsurePublic(slotDuplicatesMethod);
+        EnsurePublic(tryExchangeMethod);
+        EnsurePublic(unslotAllMethod);
+
+        // A. Безопасный хост корутины ExchangeRoutine при скрытом окне инвентаря
+        var getExchangeRunner = itemExchangeType.Methods.FirstOrDefault(m => m.Name == "GetExchangeRunner");
+        if (getExchangeRunner == null)
+        {
+            getExchangeRunner = new MethodDefinition(
+                "GetExchangeRunner",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                monoBehaviourRef);
+            getExchangeRunner.Parameters.Add(new ParameterDefinition("self", ParameterAttributes.None, itemExchangeType));
+
+            var ilRun = getExchangeRunner.Body.GetILProcessor();
+            var lblShop = ilRun.Create(OpCodes.Ldsfld, normalShopField);
+            var lblRetDup = ilRun.Create(OpCodes.Ret);
+
+            ilRun.Emit(OpCodes.Ldarg_0);
+            ilRun.Emit(OpCodes.Brfalse_S, lblShop);
+            ilRun.Emit(OpCodes.Ldarg_0);
+            ilRun.Emit(OpCodes.Callvirt, isActiveAndEnabledRef);
+            ilRun.Emit(OpCodes.Brfalse_S, lblShop);
+            ilRun.Emit(OpCodes.Ldarg_0);
+            ilRun.Emit(OpCodes.Ret);
+
+            ilRun.Append(lblShop);
+            ilRun.Emit(OpCodes.Dup);
+            ilRun.Emit(OpCodes.Call, opImplicitRef);
+            ilRun.Emit(OpCodes.Brtrue_S, lblRetDup);
+            ilRun.Emit(OpCodes.Pop);
+            ilRun.Emit(OpCodes.Ldarg_0);
+            ilRun.Emit(OpCodes.Ret);
+
+            ilRun.Append(lblRetDup);
+            getExchangeRunner.Body.OptimizeMacros();
+            itemExchangeType.Methods.Add(getExchangeRunner);
+        }
+
+        if (tryExchangeMethod.HasBody &&
+            !tryExchangeMethod.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("GetExchangeRunner") == true))
+        {
+            var hostLdarg0 = tryExchangeMethod.Body.Instructions.FirstOrDefault(i =>
+                i.OpCode == OpCodes.Ldarg_0 && i.Next?.OpCode == OpCodes.Ldarg_0);
+            if (hostLdarg0 != null)
+            {
+                tryExchangeMethod.Body.SimplifyMacros();
+                var ilTry = tryExchangeMethod.Body.GetILProcessor();
+                ilTry.InsertAfter(hostLdarg0, ilTry.Create(OpCodes.Call, getExchangeRunner));
+                tryExchangeMethod.Body.OptimizeMacros();
+            }
+        }
+
+        // B. Разблокировка вкладок CatInventory.Tabs.EnableAllTabs(true) по завершении ExchangeRoutine
+        var exchangeStateMachine = itemExchangeType.NestedTypes.FirstOrDefault(nt => nt.Name.StartsWith("<ExchangeRoutine>d__"));
+        var exMoveNext = exchangeStateMachine?.Methods.FirstOrDefault(m => m.Name == "MoveNext");
+        if (exMoveNext?.HasBody == true &&
+            !exMoveNext.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("EnableAllTabs") == true))
+        {
+            var finalLoadZero = exMoveNext.Body.Instructions.LastOrDefault(i =>
+                i.OpCode == OpCodes.Ldc_I4_0 && i.Next?.OpCode == OpCodes.Ret);
+            if (finalLoadZero != null)
+            {
+                exMoveNext.Body.SimplifyMacros();
+                var ilEx = exMoveNext.Body.GetILProcessor();
+                ilEx.InsertBefore(finalLoadZero, ilEx.Create(OpCodes.Ldsfld, catInvInstanceField));
+                ilEx.InsertBefore(finalLoadZero, ilEx.Create(OpCodes.Call, opImplicitRef));
+                ilEx.InsertBefore(finalLoadZero, ilEx.Create(OpCodes.Brfalse, finalLoadZero));
+                ilEx.InsertBefore(finalLoadZero, ilEx.Create(OpCodes.Ldsfld, catInvInstanceField));
+                ilEx.InsertBefore(finalLoadZero, ilEx.Create(OpCodes.Ldfld, catInvTabsField));
+                ilEx.InsertBefore(finalLoadZero, ilEx.Create(OpCodes.Call, opImplicitRef));
+                ilEx.InsertBefore(finalLoadZero, ilEx.Create(OpCodes.Brfalse, finalLoadZero));
+                ilEx.InsertBefore(finalLoadZero, ilEx.Create(OpCodes.Ldsfld, catInvInstanceField));
+                ilEx.InsertBefore(finalLoadZero, ilEx.Create(OpCodes.Ldfld, catInvTabsField));
+                ilEx.InsertBefore(finalLoadZero, ilEx.Create(OpCodes.Ldc_I4_1));
+                ilEx.InsertBefore(finalLoadZero, ilEx.Create(OpCodes.Callvirt, enableAllTabsMethod));
+                exMoveNext.Body.OptimizeMacros();
+            }
+        }
+
+        // C. Фоновый метод ItemExchange.TryAutoExchangeDuplicates()
+        var tickField = itemExchangeType.Fields.FirstOrDefault(f => f.Name == "_autoExchangeTick");
+        if (tickField == null)
+        {
+            tickField = new FieldDefinition(
+                "_autoExchangeTick",
+                FieldAttributes.Public | FieldAttributes.Static,
+                module.TypeSystem.Int32);
+            itemExchangeType.Fields.Add(tickField);
+        }
+
+        var autoExchangeMethod = itemExchangeType.Methods.FirstOrDefault(m => m.Name == "TryAutoExchangeDuplicates");
+        if (autoExchangeMethod == null)
+        {
+            autoExchangeMethod = new MethodDefinition(
+                "TryAutoExchangeDuplicates",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.Void);
+            autoExchangeMethod.Body.InitLocals = true;
+
+            var vEx = new VariableDefinition(itemExchangeType);
+            var vQuality = new VariableDefinition(qualityInfoType);
+            autoExchangeMethod.Body.Variables.Add(vEx);
+            autoExchangeMethod.Body.Variables.Add(vQuality);
+
+            var il = autoExchangeMethod.Body.GetILProcessor();
+            var retOut = il.Create(OpCodes.Ret);
+
+            // Проверка раз в 12 секунд
+            il.Emit(OpCodes.Ldsfld, tickField);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stsfld, tickField);
+            il.Emit(OpCodes.Ldc_I4_S, (sbyte)12);
+            il.Emit(OpCodes.Blt, retOut);
+
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stsfld, tickField);
+
+            il.Emit(OpCodes.Ldsfld, catInvInstanceField);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, retOut);
+
+            il.Emit(OpCodes.Ldsfld, catInvInstanceField);
+            il.Emit(OpCodes.Ldfld, catInvInitField);
+            il.Emit(OpCodes.Brfalse, retOut);
+
+            il.Emit(OpCodes.Ldsfld, catInvInstanceField);
+            il.Emit(OpCodes.Ldfld, catInvFetchingField);
+            il.Emit(OpCodes.Brtrue, retOut);
+
+            il.Emit(OpCodes.Ldsfld, chestIsExchangingField);
+            il.Emit(OpCodes.Brtrue, retOut);
+
+            il.Emit(OpCodes.Ldsfld, exInstanceField);
+            il.Emit(OpCodes.Stloc, vEx);
+            il.Emit(OpCodes.Ldloc, vEx);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, retOut);
+
+            il.Emit(OpCodes.Ldloc, vEx);
+            il.Emit(OpCodes.Callvirt, isVisibleMethod);
+            il.Emit(OpCodes.Brtrue, retOut);
+
+            il.Emit(OpCodes.Ldloc, vEx);
+            il.Emit(OpCodes.Ldfld, isExchangingField);
+            il.Emit(OpCodes.Brtrue, retOut);
+
+            il.Emit(OpCodes.Ldloc, vEx);
+            il.Emit(OpCodes.Callvirt, hasItemsSlottedMethod);
+            il.Emit(OpCodes.Brtrue, retOut);
+
+            var tryStart = il.Create(OpCodes.Ldloc, vEx);
+            var checkEmotes = il.Create(OpCodes.Ldloc, vEx);
+            var doSlot = il.Create(OpCodes.Ldloc, vEx);
+            var unslotLbl = il.Create(OpCodes.Ldloc, vEx);
+            var leaveRet = il.Create(OpCodes.Leave, retOut);
+
+            // Группа 0: Cosmetics -> вкладка 0
+            il.Append(tryStart);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ldloca, vQuality);
+            il.Emit(OpCodes.Callvirt, canFillMethod);
+            il.Emit(OpCodes.Brfalse, checkEmotes);
+
+            il.Emit(OpCodes.Ldloc, vEx);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stfld, curTabIdxField);
+            il.Emit(OpCodes.Br, doSlot);
+
+            // Группа 1: Emotes -> вкладка 3
+            il.Append(checkEmotes);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Ldloca, vQuality);
+            il.Emit(OpCodes.Callvirt, canFillMethod);
+            il.Emit(OpCodes.Brfalse, leaveRet);
+
+            il.Emit(OpCodes.Ldloc, vEx);
+            il.Emit(OpCodes.Ldc_I4_3);
+            il.Emit(OpCodes.Stfld, curTabIdxField);
+
+            // Заполняем слоты реальными излишками (> 1 шт.) и запускаем обмен
+            il.Append(doSlot);
+            il.Emit(OpCodes.Callvirt, slotDuplicatesMethod);
+
+            il.Emit(OpCodes.Ldloc, vEx);
+            il.Emit(OpCodes.Ldfld, possibleExchangesField);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ble, unslotLbl);
+
+            il.Emit(OpCodes.Ldloc, vEx);
+            il.Emit(OpCodes.Callvirt, tryExchangeMethod);
+            il.Emit(OpCodes.Br, leaveRet);
+
+            il.Append(unslotLbl);
+            il.Emit(OpCodes.Callvirt, unslotAllMethod);
+
+            il.Append(leaveRet);
+
+            var catchStart = il.Create(OpCodes.Pop);
+            il.Append(catchStart);
+            il.Emit(OpCodes.Leave, retOut);
+
+            il.Append(retOut);
+
+            autoExchangeMethod.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Catch)
+            {
+                CatchType = exceptionRef,
+                TryStart = tryStart,
+                TryEnd = catchStart,
+                HandlerStart = catchStart,
+                HandlerEnd = retOut
+            });
+
+            autoExchangeMethod.Body.OptimizeMacros();
+            itemExchangeType.Methods.Add(autoExchangeMethod);
+        }
+
+        RegisterScheduledCall(dispatcher, autoExchangeMethod);
+        log?.Invoke("  [+] ItemExchange.TryAutoExchangeDuplicates -> авто-крафт 10 реальных дубликатов в редкость выше");
+    }
+
+    private static void PatchAutoClaimPawPass(ModuleDefinition module, DefaultAssemblyResolver resolver, Action<string>? log)
+    {
+        var dispatcher = EnsureBackgroundScheduler(module);
+        var pawPassMgrType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.PawPass.PawPassManager");
+        var pawPassEntityType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.PawPass.PawPassEntity");
+        var pawPassMilestoneType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.PawPass.PawPassMilestone");
+        var pawPassItemType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.PawPass.PawPassItem");
+        var steamExchangeType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamJsonParser.SteamExchange");
+        var achievementStatsType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.Achievements.AchievementStats");
+        var steamIdRefType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamItemIdReference");
+        var steamItemRuntimeType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamItemRuntime");
+        var newItemPopupType = module.Types.FirstOrDefault(t => t.FullName == "NewItemPopup");
+        var catInventoryType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.CatInventory");
+        var chestExchangerType = module.Types.FirstOrDefault(t => t.FullName == "Steam.ChestExchanger");
+
+        if (dispatcher == null || pawPassMgrType == null || pawPassEntityType == null || pawPassMilestoneType == null ||
+            pawPassItemType == null || steamExchangeType == null || achievementStatsType == null || steamIdRefType == null ||
+            steamItemRuntimeType == null || newItemPopupType == null || catInventoryType == null || chestExchangerType == null)
+        {
+            log?.Invoke("  [-] Классы PawPass не найдены в сборке, пропуск Auto-PawPass.");
+            return;
+        }
+
+        var coreAsm = resolver.Resolve(new AssemblyNameReference("UnityEngine.CoreModule", new Version(0, 0, 0, 0)));
+        var mscorlibAsm = resolver.Resolve(new AssemblyNameReference("mscorlib", new Version(4, 0, 0, 0)));
+        var heathenAsm = resolver.Resolve(new AssemblyNameReference("Heathen.Steamworks", new Version(0, 0, 0, 0)));
+        var swnetAsm = resolver.Resolve(new AssemblyNameReference("com.rlabrecque.steamworks.net", new Version(0, 0, 0, 0)));
+
+        var uObjectType = coreAsm.MainModule.Types.First(t => t.FullName == "UnityEngine.Object");
+        var exceptionType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Exception");
+        var actionType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Action");
+        var openAction2Type = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Action`2");
+        var openListType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Collections.Generic.List`1");
+        var itemDetailType = heathenAsm.MainModule.Types.First(t => t.FullName == "Heathen.SteamworksIntegration.ItemDetail");
+        var itemDataType = heathenAsm.MainModule.Types.First(t => t.FullName == "Heathen.SteamworksIntegration.ItemData");
+        var steamUserStatsType = swnetAsm.MainModule.Types.First(t => t.FullName == "Steamworks.SteamUserStats");
+
+        var opImplicitRef = module.ImportReference(uObjectType.Methods.First(m => m.Name == "op_Implicit" && m.Parameters.Count == 1));
+        var exceptionRef = module.ImportReference(exceptionType);
+        var actionInvokeRef = module.ImportReference(actionType.Methods.First(m => m.Name == "Invoke" && m.Parameters.Count == 0));
+        var itemDetailRef = module.ImportReference(itemDetailType);
+        var itemDetailArrayRef = new ArrayType(itemDetailRef);
+        var getDefinitionRef = module.ImportReference(itemDetailType.Methods.First(m => m.Name == "get_Definition" && m.Parameters.Count == 0));
+        var itemDataIdFieldRef = module.ImportReference(itemDataType.Fields.First(f => f.Name == "id"));
+        var storeStatsRef = module.ImportReference(steamUserStatsType.Methods.First(m => m.Name == "StoreStats" && m.Parameters.Count == 0));
+
+        // Action<bool, ItemDetail[]>::.ctor(object, IntPtr)
+        var actionClaimCtorRef = MakeHostInstanceGeneric(
+            module,
+            openAction2Type.Methods.First(m => m.Name == ".ctor" && m.Parameters.Count == 2),
+            module.TypeSystem.Boolean,
+            itemDetailArrayRef);
+
+        // List<PawPassMilestone>
+        var listMilestoneType = new GenericInstanceType(module.ImportReference(openListType));
+        listMilestoneType.GenericArguments.Add(pawPassMilestoneType);
+        var listMilestoneCountRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == "get_Count"), pawPassMilestoneType);
+        var listMilestoneGetRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == "get_Item"), pawPassMilestoneType);
+
+        // List<PawPassEntity>
+        var listPassType = new GenericInstanceType(module.ImportReference(openListType));
+        listPassType.GenericArguments.Add(pawPassEntityType);
+        var listPassCountRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == "get_Count"), pawPassEntityType);
+        var listPassGetRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == "get_Item"), pawPassEntityType);
+
+        // Поля и методы PawPass и инвентаря
+        var mgrInstanceField = pawPassMgrType.Fields.FirstOrDefault(f => f.Name == "Instance" && f.IsStatic);
+        var mgrInitField = pawPassMgrType.Fields.FirstOrDefault(f => f.Name == "IsInitialized");
+        var mgrClaimingAllField = pawPassMgrType.Fields.FirstOrDefault(f => f.Name == "_isClaimingAll");
+        var activePassField = pawPassMgrType.Fields.FirstOrDefault(f => f.Name == "ActivePass");
+        var selectedPassField = pawPassMgrType.Fields.FirstOrDefault(f => f.Name == "SelectedPass");
+        var playablePassesMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "get_PlayablePasses");
+        var resolveActivePassMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "ResolveActivePass");
+        var tapsForMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "TapsFor" && m.Parameters.Count == 1);
+        var dismissHighlightMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "DismissClaimableHighlight");
+        var refreshMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "Refresh" && m.Parameters.Count == 0);
+
+        var reqTapsField = pawPassEntityType.Fields.FirstOrDefault(f => f.Name == "RequiredTapsPerMilestone");
+        var totalMilestonesMethod = pawPassEntityType.Methods.FirstOrDefault(m => m.Name == "get_TotalMilestones");
+        var freeKeyField = pawPassEntityType.Fields.FirstOrDefault(f => f.Name == "FreeKey");
+        var premKeyField = pawPassEntityType.Fields.FirstOrDefault(f => f.Name == "PremiumKey");
+        var freeMilestonesField = pawPassEntityType.Fields.FirstOrDefault(f => f.Name == "FreePassMilestones");
+        var premMilestonesField = pawPassEntityType.Fields.FirstOrDefault(f => f.Name == "PremiumPassMilestones");
+
+        var steamItemBaseType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamJsonParser.SteamItemBase");
+        var hasItemMethod = steamItemBaseType?.Methods.FirstOrDefault(m => m.Name == "get_HasItem");
+
+        var isUnclaimedMethod = pawPassMilestoneType.Methods.FirstOrDefault(m => m.Name == "get_IsUnclaimed");
+        var claimExchangeField = pawPassMilestoneType.Fields.FirstOrDefault(f => f.Name == "ClaimExchange");
+        var claimMilestoneMethod = pawPassMilestoneType.Methods.FirstOrDefault(m => m.Name == "Claim" && m.Parameters.Count == 1);
+        var canExchangeMethod = steamExchangeType.Methods.FirstOrDefault(m => m.Name == "CanExchange" && m.Parameters.Count == 0);
+
+        var isConsumableRewardMethod = pawPassItemType.Methods.FirstOrDefault(m => m.Name == "IsConsumableReward" && m.Parameters.Count == 2);
+        var incrementItemsMethod = achievementStatsType.Methods.FirstOrDefault(m => m.Name == "IncrementItems" && m.Parameters.Count == 0);
+        var idRefInstField = steamIdRefType.Fields.FirstOrDefault(f => f.Name == "Inst" && f.IsStatic);
+        var tryGetItemMethod = steamIdRefType.Methods.FirstOrDefault(m => m.Name == "TryGetItem" && m.Parameters.Count == 2);
+        var onItemUpdatedField = steamItemRuntimeType.Fields.FirstOrDefault(f => f.Name == "OnItemUpdated");
+        var isConsumableProp = steamItemRuntimeType.Methods.FirstOrDefault(m => m.Name == "get_IsConsumable");
+        var popupInstanceField = newItemPopupType.Fields.FirstOrDefault(f => f.Name == "Instance" && f.IsStatic);
+        var showPopupMethod = newItemPopupType.Methods.FirstOrDefault(m => m.Name == "ShowPopup" && m.Parameters.Count == 1);
+        var catInvInstanceField = catInventoryType.Fields.FirstOrDefault(f => f.Name == "Instance" && f.IsStatic);
+        var catInvInitField = catInventoryType.Fields.FirstOrDefault(f => f.Name == "IsInitialized");
+        var catInvUpdateVisualsMethod = catInventoryType.Methods.FirstOrDefault(m => m.Name == "UpdateVisuals" && m.Parameters.Count == 0);
+        var chestIsExchangingField = chestExchangerType.Fields.FirstOrDefault(f => f.Name == "IsExchanging" && f.IsStatic);
+
+        if (mgrInstanceField == null || mgrInitField == null || mgrClaimingAllField == null || activePassField == null ||
+            selectedPassField == null || playablePassesMethod == null || resolveActivePassMethod == null || tapsForMethod == null ||
+            dismissHighlightMethod == null || refreshMethod == null || reqTapsField == null || totalMilestonesMethod == null ||
+            freeKeyField == null || premKeyField == null || hasItemMethod == null ||
+            freeMilestonesField == null || premMilestonesField == null || isUnclaimedMethod == null || claimExchangeField == null ||
+            claimMilestoneMethod == null || canExchangeMethod == null || isConsumableRewardMethod == null || incrementItemsMethod == null ||
+            idRefInstField == null || tryGetItemMethod == null || onItemUpdatedField == null || isConsumableProp == null ||
+            popupInstanceField == null || showPopupMethod == null || catInvInstanceField == null || catInvInitField == null ||
+            catInvUpdateVisualsMethod == null || chestIsExchangingField == null)
+        {
+            log?.Invoke("  [-] Не найдены все поля/методы PawPass для Auto-Claim.");
+            return;
+        }
+
+        EnsurePublic(pawPassMgrType);
+        EnsurePublic(mgrInstanceField);
+        EnsurePublic(mgrInitField);
+        EnsurePublic(activePassField);
+        EnsurePublic(selectedPassField);
+        EnsurePublic(playablePassesMethod);
+        EnsurePublic(resolveActivePassMethod);
+        EnsurePublic(tapsForMethod);
+        EnsurePublic(dismissHighlightMethod);
+        EnsurePublic(refreshMethod);
+        EnsurePublic(pawPassEntityType);
+        EnsurePublic(reqTapsField);
+        EnsurePublic(totalMilestonesMethod);
+        EnsurePublic(freeKeyField);
+        EnsurePublic(premKeyField);
+        EnsurePublic(hasItemMethod);
+        EnsurePublic(freeMilestonesField);
+        EnsurePublic(premMilestonesField);
+        EnsurePublic(pawPassMilestoneType);
+        EnsurePublic(isUnclaimedMethod);
+        EnsurePublic(claimExchangeField);
+        EnsurePublic(claimMilestoneMethod);
+        EnsurePublic(steamExchangeType);
+        EnsurePublic(canExchangeMethod);
+        EnsurePublic(pawPassItemType);
+        EnsurePublic(isConsumableRewardMethod);
+        EnsurePublic(achievementStatsType);
+        EnsurePublic(incrementItemsMethod);
+        EnsurePublic(idRefInstField);
+        EnsurePublic(tryGetItemMethod);
+        EnsurePublic(onItemUpdatedField);
+        EnsurePublic(isConsumableProp);
+        EnsurePublic(newItemPopupType);
+        EnsurePublic(popupInstanceField);
+        EnsurePublic(showPopupMethod);
+        EnsurePublic(catInvInstanceField);
+        EnsurePublic(catInvInitField);
+        EnsurePublic(catInvUpdateVisualsMethod);
+        EnsurePublic(chestIsExchangingField);
+
+        FieldDefinition EnsureStaticField(string name, TypeReference type)
+        {
+            var existing = pawPassMgrType.Fields.FirstOrDefault(f => f.Name == name);
+            if (existing != null) return existing;
+            var created = new FieldDefinition(name, FieldAttributes.Public | FieldAttributes.Static, type);
+            pawPassMgrType.Fields.Add(created);
+            return created;
+        }
+
+        var tickField = EnsureStaticField("_autoClaimTick", module.TypeSystem.Int32);
+        var busyField = EnsureStaticField("_autoClaimBusy", module.TypeSystem.Boolean);
+        var cooldownField = EnsureStaticField("_autoClaimCooldown", module.TypeSystem.Int32);
+        var currentMsField = EnsureStaticField("_autoClaimCurrent", pawPassMilestoneType);
+
+        // 1. Callback: OnAutoClaimCompleted(bool success, ItemDetail[] rewards)
+        var onCompletedMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "OnAutoClaimCompleted");
+        if (onCompletedMethod == null)
+        {
+            onCompletedMethod = new MethodDefinition(
+                "OnAutoClaimCompleted",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.Void);
+            onCompletedMethod.Parameters.Add(new ParameterDefinition("success", ParameterAttributes.None, module.TypeSystem.Boolean));
+            onCompletedMethod.Parameters.Add(new ParameterDefinition("rewards", ParameterAttributes.None, itemDetailArrayRef));
+            onCompletedMethod.Body.InitLocals = true;
+
+            var vMs = new VariableDefinition(pawPassMilestoneType);
+            var vI = new VariableDefinition(module.TypeSystem.Int32);
+            var vDetail = new VariableDefinition(itemDetailRef);
+            var vDefId = new VariableDefinition(module.TypeSystem.Int32);
+            var vRt = new VariableDefinition(steamItemRuntimeType);
+
+            onCompletedMethod.Body.Variables.Add(vMs);
+            onCompletedMethod.Body.Variables.Add(vI);
+            onCompletedMethod.Body.Variables.Add(vDetail);
+            onCompletedMethod.Body.Variables.Add(vDefId);
+            onCompletedMethod.Body.Variables.Add(vRt);
+
+            var il = onCompletedMethod.Body.GetILProcessor();
+            var retEnd = il.Create(OpCodes.Ret);
+            var onSuccess = il.Create(OpCodes.Ldc_I4_2);
+
+            il.Emit(OpCodes.Ldsfld, currentMsField);
+            il.Emit(OpCodes.Stloc, vMs);
+            il.Emit(OpCodes.Ldnull);
+            il.Emit(OpCodes.Stsfld, currentMsField);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stsfld, busyField);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Brtrue, onSuccess);
+            il.Emit(OpCodes.Ldc_I4_S, (sbyte)30);
+            il.Emit(OpCodes.Stsfld, cooldownField);
+            il.Emit(OpCodes.Ret);
+
+            il.Append(onSuccess);
+            il.Emit(OpCodes.Stsfld, cooldownField);
+
+            var tryStart = il.Create(OpCodes.Ldarg_1);
+            var afterLoop = il.Create(OpCodes.Ldsfld, catInvInstanceField);
+            var loopBody = il.Create(OpCodes.Ldarg_1);
+            var loopNext = il.Create(OpCodes.Ldloc, vI);
+            var loopCond = il.Create(OpCodes.Ldloc, vI);
+            var invokeAct = il.Create(OpCodes.Callvirt, actionInvokeRef);
+            var checkPopup = il.Create(OpCodes.Ldloc, vMs);
+            var fallbackConsumable = il.Create(OpCodes.Ldloc, vRt);
+            var checkShowPopup = il.Create(OpCodes.Brtrue, loopNext);
+            var updateMgr = il.Create(OpCodes.Ldsfld, mgrInstanceField);
+            var leaveEnd = il.Create(OpCodes.Leave, retEnd);
+
+            il.Append(tryStart);
+            il.Emit(OpCodes.Brfalse, afterLoop);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, vI);
+            il.Emit(OpCodes.Br, loopCond);
+
+            il.Append(loopBody);
+            il.Emit(OpCodes.Ldloc, vI);
+            il.Emit(OpCodes.Ldelem_Any, itemDetailRef);
+            il.Emit(OpCodes.Stloc, vDetail);
+
+            il.Emit(OpCodes.Call, incrementItemsMethod);
+
+            il.Emit(OpCodes.Ldloca, vDetail);
+            il.Emit(OpCodes.Call, getDefinitionRef);
+            il.Emit(OpCodes.Ldfld, itemDataIdFieldRef);
+            il.Emit(OpCodes.Stloc, vDefId);
+
+            il.Emit(OpCodes.Ldsfld, idRefInstField);
+            il.Emit(OpCodes.Brfalse, loopNext);
+            il.Emit(OpCodes.Ldsfld, idRefInstField);
+            il.Emit(OpCodes.Ldloc, vDefId);
+            il.Emit(OpCodes.Ldloca, vRt);
+            il.Emit(OpCodes.Callvirt, tryGetItemMethod);
+            il.Emit(OpCodes.Brfalse, loopNext);
+            il.Emit(OpCodes.Ldloc, vRt);
+            il.Emit(OpCodes.Brfalse, loopNext);
+
+            il.Emit(OpCodes.Ldloc, vRt);
+            il.Emit(OpCodes.Ldfld, onItemUpdatedField);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Brtrue, invokeAct);
+            il.Emit(OpCodes.Pop);
+            il.Emit(OpCodes.Br, checkPopup);
+
+            il.Append(invokeAct);
+
+            il.Append(checkPopup);
+            il.Emit(OpCodes.Brfalse, fallbackConsumable);
+            il.Emit(OpCodes.Ldloc, vMs);
+            il.Emit(OpCodes.Ldloc, vDefId);
+            il.Emit(OpCodes.Call, isConsumableRewardMethod);
+            il.Emit(OpCodes.Br, checkShowPopup);
+
+            il.Append(fallbackConsumable);
+            il.Emit(OpCodes.Callvirt, isConsumableProp);
+
+            il.Append(checkShowPopup);
+            il.Emit(OpCodes.Ldsfld, popupInstanceField);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, loopNext);
+            il.Emit(OpCodes.Ldsfld, popupInstanceField);
+            il.Emit(OpCodes.Ldloc, vDefId);
+            il.Emit(OpCodes.Callvirt, showPopupMethod);
+
+            il.Append(loopNext);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, vI);
+
+            il.Append(loopCond);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldlen);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Blt, loopBody);
+
+            il.Append(afterLoop);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, updateMgr);
+            il.Emit(OpCodes.Ldsfld, catInvInstanceField);
+            il.Emit(OpCodes.Callvirt, catInvUpdateVisualsMethod);
+
+            il.Append(updateMgr);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, leaveEnd);
+            il.Emit(OpCodes.Ldsfld, mgrInstanceField);
+            il.Emit(OpCodes.Callvirt, dismissHighlightMethod);
+            il.Emit(OpCodes.Ldsfld, mgrInstanceField);
+            il.Emit(OpCodes.Callvirt, refreshMethod);
+
+            il.Append(leaveEnd);
+
+            var catchStart = il.Create(OpCodes.Pop);
+            il.Append(catchStart);
+            il.Emit(OpCodes.Leave, retEnd);
+
+            il.Append(retEnd);
+
+            onCompletedMethod.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Catch)
+            {
+                CatchType = exceptionRef,
+                TryStart = tryStart,
+                TryEnd = catchStart,
+                HandlerStart = catchStart,
+                HandlerEnd = retEnd
+            });
+
+            onCompletedMethod.Body.OptimizeMacros();
+            pawPassMgrType.Methods.Add(onCompletedMethod);
+        }
+
+        // 2. Helper: FindClaimableInList(List<PawPassMilestone> list, int reachedCount) -> PawPassMilestone
+        var findInListMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "FindClaimableInList");
+        if (findInListMethod == null)
+        {
+            findInListMethod = new MethodDefinition(
+                "FindClaimableInList",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                pawPassMilestoneType);
+            findInListMethod.Parameters.Add(new ParameterDefinition("list", ParameterAttributes.None, listMilestoneType));
+            findInListMethod.Parameters.Add(new ParameterDefinition("reachedCount", ParameterAttributes.None, module.TypeSystem.Int32));
+            findInListMethod.Body.InitLocals = true;
+
+            var vLimit = new VariableDefinition(module.TypeSystem.Int32);
+            var vI = new VariableDefinition(module.TypeSystem.Int32);
+            var vM = new VariableDefinition(pawPassMilestoneType);
+            findInListMethod.Body.Variables.Add(vLimit);
+            findInListMethod.Body.Variables.Add(vI);
+            findInListMethod.Body.Variables.Add(vM);
+
+            var il = findInListMethod.Body.GetILProcessor();
+            var retNull = il.Create(OpCodes.Ldnull);
+            var storeLimit = il.Create(OpCodes.Stloc, vLimit);
+            var useCount = il.Create(OpCodes.Ldloc, vLimit);
+            var loopBody = il.Create(OpCodes.Ldarg_0);
+            var loopNext = il.Create(OpCodes.Ldloc, vI);
+            var loopCond = il.Create(OpCodes.Ldloc, vI);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Brfalse, retNull);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Callvirt, listMilestoneCountRef);
+            il.Emit(OpCodes.Stloc, vLimit);
+
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldloc, vLimit);
+            il.Emit(OpCodes.Bge, useCount);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Br, storeLimit);
+
+            il.Append(useCount);
+            il.Append(storeLimit);
+
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, vI);
+            il.Emit(OpCodes.Br, loopCond);
+
+            il.Append(loopBody);
+            il.Emit(OpCodes.Ldloc, vI);
+            il.Emit(OpCodes.Callvirt, listMilestoneGetRef);
+            il.Emit(OpCodes.Stloc, vM);
+
+            il.Emit(OpCodes.Ldloc, vM);
+            il.Emit(OpCodes.Brfalse, loopNext);
+
+            il.Emit(OpCodes.Ldloc, vM);
+            il.Emit(OpCodes.Callvirt, isUnclaimedMethod);
+            il.Emit(OpCodes.Brfalse, loopNext);
+
+            il.Emit(OpCodes.Ldloc, vM);
+            il.Emit(OpCodes.Ldfld, claimExchangeField);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, loopNext);
+
+            il.Emit(OpCodes.Ldloc, vM);
+            il.Emit(OpCodes.Ldfld, claimExchangeField);
+            il.Emit(OpCodes.Callvirt, canExchangeMethod);
+            il.Emit(OpCodes.Brfalse, loopNext);
+
+            il.Emit(OpCodes.Ldloc, vM);
+            il.Emit(OpCodes.Ret);
+
+            il.Append(loopNext);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, vI);
+
+            il.Append(loopCond);
+            il.Emit(OpCodes.Ldloc, vLimit);
+            il.Emit(OpCodes.Blt, loopBody);
+
+            il.Append(retNull);
+            il.Emit(OpCodes.Ret);
+
+            findInListMethod.Body.OptimizeMacros();
+            pawPassMgrType.Methods.Add(findInListMethod);
+        }
+
+        // 3. Helper: FindClaimableInPass(PawPassEntity pass) -> PawPassMilestone
+        var findInPassMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "FindClaimableInPass");
+        if (findInPassMethod == null)
+        {
+            findInPassMethod = new MethodDefinition(
+                "FindClaimableInPass",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                pawPassMilestoneType);
+            findInPassMethod.Parameters.Add(new ParameterDefinition("pass", ParameterAttributes.None, pawPassEntityType));
+            findInPassMethod.Body.InitLocals = true;
+
+            var vReq = new VariableDefinition(module.TypeSystem.Int32);
+            var vReached = new VariableDefinition(module.TypeSystem.Int32);
+            var vTotal = new VariableDefinition(module.TypeSystem.Int32);
+            var vRes = new VariableDefinition(pawPassMilestoneType);
+            findInPassMethod.Body.Variables.Add(vReq);
+            findInPassMethod.Body.Variables.Add(vReached);
+            findInPassMethod.Body.Variables.Add(vTotal);
+            findInPassMethod.Body.Variables.Add(vRes);
+
+            var il = findInPassMethod.Body.GetILProcessor();
+            var retNull = il.Create(OpCodes.Ldnull);
+            var checkReachedPos = il.Create(OpCodes.Ldloc, vReached);
+            var retRes = il.Create(OpCodes.Ldloc, vRes);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, retNull);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, reqTapsField);
+            il.Emit(OpCodes.Stloc, vReq);
+            il.Emit(OpCodes.Ldloc, vReq);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ble, retNull);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, tapsForMethod);
+            il.Emit(OpCodes.Ldloc, vReq);
+            il.Emit(OpCodes.Div);
+            il.Emit(OpCodes.Stloc, vReached);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Callvirt, totalMilestonesMethod);
+            il.Emit(OpCodes.Stloc, vTotal);
+
+            il.Emit(OpCodes.Ldloc, vReached);
+            il.Emit(OpCodes.Ldloc, vTotal);
+            il.Emit(OpCodes.Ble, checkReachedPos);
+            il.Emit(OpCodes.Ldloc, vTotal);
+            il.Emit(OpCodes.Stloc, vReached);
+
+            il.Append(checkReachedPos);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ble, retNull);
+
+            var checkPremTrack = il.Create(OpCodes.Ldarg_0);
+
+            // Проверяем реальное наличие FreeKey в Steam перед обходом бесплатной ветки
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, freeKeyField);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, checkPremTrack);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, freeKeyField);
+            il.Emit(OpCodes.Callvirt, hasItemMethod);
+            il.Emit(OpCodes.Brfalse, checkPremTrack);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, freeMilestonesField);
+            il.Emit(OpCodes.Ldloc, vReached);
+            il.Emit(OpCodes.Call, findInListMethod);
+            il.Emit(OpCodes.Stloc, vRes);
+            il.Emit(OpCodes.Ldloc, vRes);
+            il.Emit(OpCodes.Brtrue, retRes);
+
+            // Проверяем реальное наличие PremiumKey в Steam перед обходом премиум-ветки (без спама в лог)
+            il.Append(checkPremTrack);
+            il.Emit(OpCodes.Ldfld, premKeyField);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, retNull);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, premKeyField);
+            il.Emit(OpCodes.Callvirt, hasItemMethod);
+            il.Emit(OpCodes.Brfalse, retNull);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, premMilestonesField);
+            il.Emit(OpCodes.Ldloc, vReached);
+            il.Emit(OpCodes.Call, findInListMethod);
+            il.Emit(OpCodes.Ret);
+
+            il.Append(retRes);
+            il.Emit(OpCodes.Ret);
+
+            il.Append(retNull);
+            il.Emit(OpCodes.Ret);
+
+            findInPassMethod.Body.OptimizeMacros();
+            pawPassMgrType.Methods.Add(findInPassMethod);
+        }
+
+        // 4. Main: TryAutoClaimPawPass()
+        var mainClaimMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "TryAutoClaimPawPass");
+        if (mainClaimMethod == null)
+        {
+            mainClaimMethod = new MethodDefinition(
+                "TryAutoClaimPawPass",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.Void);
+            mainClaimMethod.Body.InitLocals = true;
+
+            var vMgr = new VariableDefinition(pawPassMgrType);
+            var vTarget = new VariableDefinition(pawPassMilestoneType);
+            var vPlayable = new VariableDefinition(listPassType);
+            var vI = new VariableDefinition(module.TypeSystem.Int32);
+            mainClaimMethod.Body.Variables.Add(vMgr);
+            mainClaimMethod.Body.Variables.Add(vTarget);
+            mainClaimMethod.Body.Variables.Add(vPlayable);
+            mainClaimMethod.Body.Variables.Add(vI);
+
+            var il = mainClaimMethod.Body.GetILProcessor();
+            var retOut = il.Create(OpCodes.Ret);
+            var checkTick = il.Create(OpCodes.Ldsfld, tickField);
+
+            il.Emit(OpCodes.Ldsfld, busyField);
+            il.Emit(OpCodes.Brtrue, retOut);
+
+            il.Emit(OpCodes.Ldsfld, cooldownField);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ble, checkTick);
+            il.Emit(OpCodes.Ldsfld, cooldownField);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Sub);
+            il.Emit(OpCodes.Stsfld, cooldownField);
+            il.Emit(OpCodes.Ret);
+
+            il.Append(checkTick);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stsfld, tickField);
+            il.Emit(OpCodes.Ldc_I4_5);
+            il.Emit(OpCodes.Blt, retOut);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stsfld, tickField);
+
+            il.Emit(OpCodes.Ldsfld, catInvInstanceField);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, retOut);
+            il.Emit(OpCodes.Ldsfld, catInvInstanceField);
+            il.Emit(OpCodes.Ldfld, catInvInitField);
+            il.Emit(OpCodes.Brfalse, retOut);
+
+            il.Emit(OpCodes.Ldsfld, chestIsExchangingField);
+            il.Emit(OpCodes.Brtrue, retOut);
+
+            il.Emit(OpCodes.Ldsfld, mgrInstanceField);
+            il.Emit(OpCodes.Stloc, vMgr);
+            il.Emit(OpCodes.Ldloc, vMgr);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brfalse, retOut);
+            il.Emit(OpCodes.Ldloc, vMgr);
+            il.Emit(OpCodes.Ldfld, mgrInitField);
+            il.Emit(OpCodes.Brfalse, retOut);
+            il.Emit(OpCodes.Ldloc, vMgr);
+            il.Emit(OpCodes.Ldfld, mgrClaimingAllField);
+            il.Emit(OpCodes.Brtrue, retOut);
+
+            var tryStart = il.Create(OpCodes.Ldloc, vMgr);
+            var afterResolve = il.Create(OpCodes.Ldloc, vMgr);
+            var doClaim = il.Create(OpCodes.Ldc_I4_1);
+            var checkPlayable = il.Create(OpCodes.Ldloc, vMgr);
+            var pBody = il.Create(OpCodes.Ldloc, vPlayable);
+            var pCond = il.Create(OpCodes.Ldloc, vI);
+            var leaveRet = il.Create(OpCodes.Leave, retOut);
+
+            il.Append(tryStart);
+            il.Emit(OpCodes.Ldfld, activePassField);
+            il.Emit(OpCodes.Call, opImplicitRef);
+            il.Emit(OpCodes.Brtrue, afterResolve);
+            il.Emit(OpCodes.Ldloc, vMgr);
+            il.Emit(OpCodes.Callvirt, resolveActivePassMethod);
+
+            il.Append(afterResolve);
+            il.Emit(OpCodes.Ldfld, activePassField);
+            il.Emit(OpCodes.Call, findInPassMethod);
+            il.Emit(OpCodes.Stloc, vTarget);
+            il.Emit(OpCodes.Ldloc, vTarget);
+            il.Emit(OpCodes.Brtrue, doClaim);
+
+            il.Emit(OpCodes.Ldloc, vMgr);
+            il.Emit(OpCodes.Ldfld, selectedPassField);
+            il.Emit(OpCodes.Call, findInPassMethod);
+            il.Emit(OpCodes.Stloc, vTarget);
+            il.Emit(OpCodes.Ldloc, vTarget);
+            il.Emit(OpCodes.Brtrue, doClaim);
+
+            il.Append(checkPlayable);
+            il.Emit(OpCodes.Callvirt, playablePassesMethod);
+            il.Emit(OpCodes.Stloc, vPlayable);
+            il.Emit(OpCodes.Ldloc, vPlayable);
+            il.Emit(OpCodes.Brfalse, leaveRet);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, vI);
+            il.Emit(OpCodes.Br, pCond);
+
+            il.Append(pBody);
+            il.Emit(OpCodes.Ldloc, vI);
+            il.Emit(OpCodes.Callvirt, listPassGetRef);
+            il.Emit(OpCodes.Call, findInPassMethod);
+            il.Emit(OpCodes.Stloc, vTarget);
+            il.Emit(OpCodes.Ldloc, vTarget);
+            il.Emit(OpCodes.Brtrue, doClaim);
+
+            il.Emit(OpCodes.Ldloc, vI);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, vI);
+
+            il.Append(pCond);
+            il.Emit(OpCodes.Ldloc, vPlayable);
+            il.Emit(OpCodes.Callvirt, listPassCountRef);
+            il.Emit(OpCodes.Blt, pBody);
+            il.Emit(OpCodes.Br, leaveRet);
+
+            // Нашли готовую награду -> синхронизируем статы в Steam и забираем напрямую без UI-анимаций
+            il.Append(doClaim);
+            il.Emit(OpCodes.Stsfld, busyField);
+            il.Emit(OpCodes.Ldloc, vTarget);
+            il.Emit(OpCodes.Stsfld, currentMsField);
+
+            il.Emit(OpCodes.Call, storeStatsRef);
+            il.Emit(OpCodes.Pop);
+
+            il.Emit(OpCodes.Ldloc, vTarget);
+            il.Emit(OpCodes.Ldnull);
+            il.Emit(OpCodes.Ldftn, onCompletedMethod);
+            il.Emit(OpCodes.Newobj, actionClaimCtorRef);
+            il.Emit(OpCodes.Callvirt, claimMilestoneMethod);
+
+            il.Append(leaveRet);
+
+            var catchStart = il.Create(OpCodes.Pop);
+            il.Append(catchStart);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stsfld, busyField);
+            il.Emit(OpCodes.Ldnull);
+            il.Emit(OpCodes.Stsfld, currentMsField);
+            il.Emit(OpCodes.Leave, retOut);
+
+            il.Append(retOut);
+
+            mainClaimMethod.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Catch)
+            {
+                CatchType = exceptionRef,
+                TryStart = tryStart,
+                TryEnd = catchStart,
+                HandlerStart = catchStart,
+                HandlerEnd = retOut
+            });
+
+            mainClaimMethod.Body.OptimizeMacros();
+            pawPassMgrType.Methods.Add(mainClaimMethod);
+        }
+
+        RegisterScheduledCall(dispatcher, mainClaimMethod);
+        log?.Invoke("  [+] PawPassManager.TryAutoClaimPawPass -> фоновый авто-сбор достигнутых наград сезона PawPass");
+    }
+
+    public static void StartWatcher(string assemblyPath, Action<string> log, CancellationToken cancellationToken, PatchOptions? options = null)
+    {
+        options ??= new PatchOptions();
         string managedDir = Path.GetDirectoryName(assemblyPath)!;
         string targetFile = Path.GetFileName(assemblyPath);
 
@@ -901,12 +2614,12 @@ public static class PatcherCore
             if (DateTime.Now - lastPatchTime < TimeSpan.FromSeconds(3)) return;
 
             log($"[!] Замечено изменение файла {targetFile} (возможно обновление игры в Steam)!");
-            Thread.Sleep(1500); // Даем Steam закончить запись
+            Thread.Sleep(1500);
 
             if (!CheckIfPatched(assemblyPath))
             {
                 log("[*] Сборка вернулась к оригинальной. Автоматическое применение патча...");
-                if (ApplyPatch(assemblyPath, log, autoOpenChests))
+                if (ApplyPatch(assemblyPath, log, options))
                 {
                     lastPatchTime = DateTime.Now;
                     log("[V] Авто-патч успешно завершён!");
