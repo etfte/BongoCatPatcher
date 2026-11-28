@@ -4,17 +4,18 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace BongoCatPatcher;
 
-public class MarketForm : Form
+public sealed class MarketForm : Form
 {
     private MarketCacheData cache;
-    private List<InventoryValuationRow> allInventoryRows = new();
-    private List<InventoryValuationRow> displayedInventoryRows = new();
-    private List<LootDropRow> dropRows = new();
+    private List<InventoryValuationRow> allInventoryRows = [];
+    private List<InventoryValuationRow> displayedInventoryRows = [];
+    private List<LootDropRow> dropRows = [];
 
     private Label lblTotalGross = null!;
     private Label lblTotalNet = null!;
@@ -30,18 +31,43 @@ public class MarketForm : Form
     private Button btnRefresh = null!;
     private Button btnOpenSteam = null!;
 
-    private DataGridView gridInventory = null!;
-    private DataGridView gridDrops = null!;
+    private BufferedDataGridView gridInventory = null!;
+    private BufferedDataGridView gridDrops = null!;
 
+    private CancellationTokenSource? scanCts;
     private string sortColumn = nameof(InventoryValuationRow.TotalBuyerValue);
     private bool sortDesc = true;
     private bool suppressEvents;
 
     public MarketForm()
     {
+        DoubleBuffered = true;
         cache = MarketScanner.LoadCache();
         InitializeComponents();
         LoadInitialState();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        CancelOngoingScan();
+        base.OnFormClosing(e);
+    }
+
+    private CancellationToken ResetScanToken()
+    {
+        CancelOngoingScan();
+        scanCts = new CancellationTokenSource();
+        return scanCts.Token;
+    }
+
+    private void CancelOngoingScan()
+    {
+        if (scanCts != null)
+        {
+            scanCts.Cancel();
+            scanCts.Dispose();
+            scanCts = null;
+        }
     }
 
     private void InitializeComponents()
@@ -50,11 +76,10 @@ public class MarketForm : Form
         Size = new Size(1080, 720);
         MinimumSize = new Size(940, 600);
         StartPosition = FormStartPosition.CenterParent;
-        BackColor = Color.FromArgb(24, 24, 27);
-        ForeColor = Color.FromArgb(244, 244, 245);
+        BackColor = UiTheme.BgDark;
+        ForeColor = UiTheme.TextPrimary;
         Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
 
-        // 1. Top KPI Cards
         var pnlKpi = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
@@ -62,32 +87,31 @@ public class MarketForm : Form
             ColumnCount = 4,
             RowCount = 1,
             Padding = new Padding(12, 10, 12, 6),
-            BackColor = Color.FromArgb(32, 32, 36)
+            BackColor = UiTheme.BgSubHeader
         };
         for (int i = 0; i < 4; i++)
             pnlKpi.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
 
-        pnlKpi.Controls.Add(CreateKpiCard("💰 Полная стоимость (цены ТП)", out lblTotalGross, Color.FromArgb(167, 139, 250)), 0, 0);
-        pnlKpi.Controls.Add(CreateKpiCard("🏦 Чистыми на баланс (-13% Steam)", out lblTotalNet, Color.FromArgb(52, 211, 153)), 1, 0);
-        pnlKpi.Controls.Add(CreateKpiCard("♻️ Чистыми за лишние дубли (>1 шт.)", out lblDuplicatesNet, Color.FromArgb(56, 189, 248)), 2, 0);
-        pnlKpi.Controls.Add(CreateKpiCard("🎁 Нафармлено по истории дропов", out lblDropsNet, Color.FromArgb(251, 191, 36)), 3, 0);
+        pnlKpi.Controls.Add(UiTheme.CreateKpiCard("💰 Полная стоимость (цены ТП)", out lblTotalGross, UiTheme.AccentPurple), 0, 0);
+        pnlKpi.Controls.Add(UiTheme.CreateKpiCard("🏦 Чистыми на баланс (-13% Steam)", out lblTotalNet, UiTheme.AccentMint), 1, 0);
+        pnlKpi.Controls.Add(UiTheme.CreateKpiCard("♻️ Чистыми за лишние дубли (>1 шт.)", out lblDuplicatesNet, UiTheme.AccentSky), 2, 0);
+        pnlKpi.Controls.Add(UiTheme.CreateKpiCard("🎁 Нафармлено по истории дропов", out lblDropsNet, UiTheme.AccentGold), 3, 0);
 
-        // 2. Controls & Craft Protection Bar
         var pnlControls = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
             Height = 82,
             Padding = new Padding(14, 8, 14, 6),
-            BackColor = Color.FromArgb(39, 39, 42),
+            BackColor = UiTheme.BgPanel,
             WrapContents = true
         };
 
-        var lblCur = new Label { Text = "Валюта:", AutoSize = true, Margin = new Padding(0, 7, 4, 4), ForeColor = Color.FromArgb(212, 212, 216) };
+        var lblCur = new Label { Text = "Валюта:", AutoSize = true, Margin = new Padding(0, 7, 4, 4), ForeColor = UiTheme.TextLabel };
         cmbCurrency = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
             Width = 95,
-            BackColor = Color.FromArgb(24, 24, 27),
+            BackColor = UiTheme.BgDark,
             ForeColor = Color.White,
             FlatStyle = FlatStyle.Flat,
             Margin = new Padding(0, 3, 14, 4)
@@ -99,7 +123,7 @@ public class MarketForm : Form
         {
             Text = "🛡️ Защищать скины от крафта дороже:",
             AutoSize = true,
-            ForeColor = Color.FromArgb(253, 224, 71),
+            ForeColor = UiTheme.AccentYellow,
             Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
             Margin = new Padding(0, 5, 6, 4),
             Cursor = Cursors.Hand
@@ -113,56 +137,54 @@ public class MarketForm : Form
             Maximum = 1000000m,
             Increment = 5.00m,
             Width = 85,
-            BackColor = Color.FromArgb(24, 24, 27),
+            BackColor = UiTheme.BgDark,
             ForeColor = Color.White,
             Margin = new Padding(0, 3, 16, 4)
         };
         numThreshold.ValueChanged += OnProtectionChanged;
 
-        btnRefresh = CreateBtn("🔄 Сканировать ТП и Инвентарь", Color.FromArgb(16, 185, 129), 235);
-        btnRefresh.Click += async (s, e) => await RunFullScanAsync();
+        var toolbarBtnMargin = new Padding(0, 2, 10, 4);
+        btnRefresh = UiTheme.CreateButton("🔄 Сканировать ТП и Инвентарь", UiTheme.AccentEmerald, 235, 30, 9f, toolbarBtnMargin);
+        btnRefresh.Click += async (_, _) => await RunFullScanAsync();
 
-        btnOpenSteam = CreateBtn("🌐 Открыть лот в Steam", Color.FromArgb(99, 102, 241), 185);
+        btnOpenSteam = UiTheme.CreateButton("🌐 Открыть лот в Steam", UiTheme.AccentIndigo, 185, 30, 9f, toolbarBtnMargin);
         btnOpenSteam.Click += OnOpenSelectedInSteam;
 
-        var lblSearch = new Label { Text = "Поиск:", AutoSize = true, Margin = new Padding(0, 9, 4, 0), ForeColor = Color.FromArgb(212, 212, 216) };
+        var lblSearch = new Label { Text = "Поиск:", AutoSize = true, Margin = new Padding(0, 9, 4, 0), ForeColor = UiTheme.TextLabel };
         txtSearch = new TextBox
         {
             Width = 210,
-            BackColor = Color.FromArgb(24, 24, 27),
+            BackColor = UiTheme.BgDark,
             ForeColor = Color.White,
             BorderStyle = BorderStyle.FixedSingle,
             Margin = new Padding(0, 6, 14, 0)
         };
-        txtSearch.TextChanged += (s, e) => RefreshInventoryGrid();
+        txtSearch.TextChanged += (_, _) => RefreshInventoryGrid();
 
-        var lblFilter = new Label { Text = "Фильтр:", AutoSize = true, Margin = new Padding(0, 9, 4, 0), ForeColor = Color.FromArgb(212, 212, 216) };
+        var lblFilter = new Label { Text = "Фильтр:", AutoSize = true, Margin = new Padding(0, 9, 4, 0), ForeColor = UiTheme.TextLabel };
         cmbFilter = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
             Width = 240,
-            BackColor = Color.FromArgb(24, 24, 27),
+            BackColor = UiTheme.BgDark,
             ForeColor = Color.White,
             FlatStyle = FlatStyle.Flat,
             Margin = new Padding(0, 5, 14, 0)
         };
-        cmbFilter.Items.AddRange(new object[]
-        {
+        cmbFilter.Items.AddRange([
             "Все предметы инвентаря",
             "Только продаваемые на ТП Steam",
             "Только лишние дубликаты (> 1 шт.)",
             "Защищённые от авто-крафта (дорогие)"
-        });
+        ]);
         cmbFilter.SelectedIndex = 0;
-        cmbFilter.SelectedIndexChanged += (s, e) => RefreshInventoryGrid();
+        cmbFilter.SelectedIndexChanged += (_, _) => RefreshInventoryGrid();
 
-        pnlControls.Controls.AddRange(new Control[]
-        {
+        pnlControls.Controls.AddRange([
             lblCur, cmbCurrency, chkProtect, numThreshold, btnRefresh, btnOpenSteam,
             lblSearch, txtSearch, lblFilter, cmbFilter
-        });
+        ]);
 
-        // 3. Tabs (Inventory Valuation & Drop Log)
         var tabs = new TabControl
         {
             Dock = DockStyle.Fill,
@@ -171,11 +193,11 @@ public class MarketForm : Form
 
         var tabInv = new TabPage("📦 Оценка инвентаря и Защита от крафта")
         {
-            BackColor = Color.FromArgb(24, 24, 27),
+            BackColor = UiTheme.BgDark,
             Padding = new Padding(8)
         };
 
-        gridInventory = CreateStyledGrid();
+        gridInventory = UiTheme.CreateStyledGrid();
         gridInventory.Columns.Add(new DataGridViewTextBoxColumn { Name = nameof(InventoryValuationRow.Name), HeaderText = "Предмет", FillWeight = 24f });
         gridInventory.Columns.Add(new DataGridViewTextBoxColumn { Name = nameof(InventoryValuationRow.Rarity), HeaderText = "Редкость", FillWeight = 11f });
         gridInventory.Columns.Add(new DataGridViewTextBoxColumn { Name = nameof(InventoryValuationRow.Slot), HeaderText = "Слот", FillWeight = 9f });
@@ -188,12 +210,12 @@ public class MarketForm : Form
         gridInventory.Columns.Add(new DataGridViewTextBoxColumn { Name = nameof(InventoryValuationRow.IsProtectedFromCraft), HeaderText = "Крафт-защита", FillWeight = 11f });
 
         gridInventory.ColumnHeaderMouseClick += OnInventoryColumnHeaderClick;
-        gridInventory.CellDoubleClick += (s, e) => OnOpenSelectedInSteam(s, e);
+        gridInventory.CellDoubleClick += OnOpenSelectedInSteam;
         tabInv.Controls.Add(gridInventory);
 
         var tabDrops = new TabPage("📜 Живой лог выпавшего лута")
         {
-            BackColor = Color.FromArgb(24, 24, 27),
+            BackColor = UiTheme.BgDark,
             Padding = new Padding(8)
         };
 
@@ -201,16 +223,16 @@ public class MarketForm : Form
         {
             Dock = DockStyle.Top,
             Height = 40,
-            BackColor = Color.FromArgb(24, 24, 27)
+            BackColor = UiTheme.BgDark
         };
-        var btnReloadDrops = CreateBtn("🔄 Обновить лог дропов", Color.FromArgb(59, 130, 246), 190);
-        btnReloadDrops.Click += (s, e) => ReloadDropHistory();
-        var btnClearDrops = CreateBtn("🗑️ Очистить историю", Color.FromArgb(239, 68, 68), 170);
+        var btnReloadDrops = UiTheme.CreateButton("🔄 Обновить лог дропов", UiTheme.AccentBlue, 190, 30, 9f, toolbarBtnMargin);
+        btnReloadDrops.Click += (_, _) => ReloadDropHistory();
+        var btnClearDrops = UiTheme.CreateButton("🗑️ Очистить историю", UiTheme.AccentRed, 170, 30, 9f, toolbarBtnMargin);
         btnClearDrops.Click += OnClearDropsClicked;
         pnlDropsTop.Controls.Add(btnReloadDrops);
         pnlDropsTop.Controls.Add(btnClearDrops);
 
-        gridDrops = CreateStyledGrid();
+        gridDrops = UiTheme.CreateStyledGrid();
         gridDrops.Columns.Add(new DataGridViewTextBoxColumn { Name = "Time", HeaderText = "Время выпадения", FillWeight = 18f });
         gridDrops.Columns.Add(new DataGridViewTextBoxColumn { Name = "Name", HeaderText = "Предмет", FillWeight = 28f });
         gridDrops.Columns.Add(new DataGridViewTextBoxColumn { Name = "Rarity", HeaderText = "Редкость", FillWeight = 14f });
@@ -224,19 +246,18 @@ public class MarketForm : Form
         tabs.TabPages.Add(tabInv);
         tabs.TabPages.Add(tabDrops);
 
-        // 4. Bottom Status Bar
         var pnlBottom = new Panel
         {
             Dock = DockStyle.Bottom,
             Height = 30,
-            BackColor = Color.FromArgb(32, 32, 36),
+            BackColor = UiTheme.BgSubHeader,
             Padding = new Padding(14, 5, 14, 4)
         };
         lblStatus = new Label
         {
             Text = "Готов к сканированию. Двойной клик по строке открывает предмет на Торговой площадке Steam.",
             AutoSize = true,
-            ForeColor = Color.FromArgb(161, 161, 170)
+            ForeColor = UiTheme.TextMuted
         };
         pnlBottom.Controls.Add(lblStatus);
 
@@ -246,101 +267,10 @@ public class MarketForm : Form
         Controls.Add(pnlBottom);
     }
 
-    private Panel CreateKpiCard(string title, out Label valueLabel, Color accent)
-    {
-        var card = new Panel
-        {
-            Dock = DockStyle.Fill,
-            Margin = new Padding(4, 2, 4, 2),
-            BackColor = Color.FromArgb(39, 39, 42),
-            Padding = new Padding(10, 6, 10, 6)
-        };
-
-        var lblTitle = new Label
-        {
-            Text = title,
-            Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
-            ForeColor = Color.FromArgb(161, 161, 170),
-            AutoSize = true,
-            Location = new Point(10, 7)
-        };
-
-        valueLabel = new Label
-        {
-            Text = "—",
-            Font = new Font("Segoe UI", 13.5f, FontStyle.Bold),
-            ForeColor = accent,
-            AutoSize = true,
-            Location = new Point(10, 30)
-        };
-
-        card.Controls.Add(lblTitle);
-        card.Controls.Add(valueLabel);
-        return card;
-    }
-
-    private Button CreateBtn(string text, Color bg, int width)
-    {
-        var btn = new Button
-        {
-            Text = text,
-            Size = new Size(width, 30),
-            BackColor = bg,
-            ForeColor = Color.White,
-            FlatStyle = FlatStyle.Flat,
-            Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-            Cursor = Cursors.Hand,
-            Margin = new Padding(0, 2, 10, 4)
-        };
-        btn.FlatAppearance.BorderSize = 0;
-        return btn;
-    }
-
-    private DataGridView CreateStyledGrid()
-    {
-        var grid = new DataGridView
-        {
-            Dock = DockStyle.Fill,
-            BackgroundColor = Color.FromArgb(15, 23, 42),
-            BorderStyle = BorderStyle.None,
-            AllowUserToAddRows = false,
-            AllowUserToDeleteRows = false,
-            AllowUserToResizeRows = false,
-            ReadOnly = true,
-            SelectionMode = DataGridViewSelectionMode.FullRowSelect,
-            MultiSelect = false,
-            RowHeadersVisible = false,
-            AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
-            EnableHeadersVisualStyles = false,
-            GridColor = Color.FromArgb(39, 39, 42)
-        };
-
-        grid.ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle
-        {
-            BackColor = Color.FromArgb(30, 41, 59),
-            ForeColor = Color.FromArgb(226, 232, 240),
-            Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-            Padding = new Padding(4)
-        };
-        grid.ColumnHeadersHeight = 32;
-
-        grid.DefaultCellStyle = new DataGridViewCellStyle
-        {
-            BackColor = Color.FromArgb(15, 23, 42),
-            ForeColor = Color.FromArgb(226, 232, 240),
-            SelectionBackColor = Color.FromArgb(55, 48, 163),
-            SelectionForeColor = Color.White,
-            Font = new Font("Segoe UI", 9f, FontStyle.Regular)
-        };
-        grid.RowTemplate.Height = 28;
-        return grid;
-    }
-
     private async void LoadInitialState()
     {
         suppressEvents = true;
-        var cur = MarketScanner.GetCurrencyById(cache.CurrencyId);
-        cmbCurrency.SelectedItem = cur;
+        cmbCurrency.SelectedItem = MarketScanner.GetCurrencyById(cache.CurrencyId);
         chkProtect.Checked = cache.ProtectExpensiveFromCraft;
         numThreshold.Value = (decimal)Math.Clamp(cache.MaxCraftPriceThreshold, 0.01, 1000000);
         suppressEvents = false;
@@ -353,12 +283,13 @@ public class MarketForm : Form
         else
         {
             MarketScanner.WriteGameConfigTsv(cache);
-            await ReloadInventoryAndDropsAsync();
+            await ReloadInventoryAndDropsAsync(ResetScanToken());
         }
     }
 
     private async Task RunFullScanAsync()
     {
+        var ct = ResetScanToken();
         btnRefresh.Enabled = false;
         try
         {
@@ -366,24 +297,40 @@ public class MarketForm : Form
             cache = await MarketScanner.RefreshMarketPricesAsync(
                 cache,
                 cur,
-                msg => { if (!IsDisposed) Invoke(() => lblStatus.Text = msg); });
+                msg =>
+                {
+                    if (!IsDisposed && !ct.IsCancellationRequested)
+                        BeginInvoke(() => { if (!IsDisposed) lblStatus.Text = msg; });
+                },
+                ct);
 
-            await ReloadInventoryAndDropsAsync();
+            if (!IsDisposed && !ct.IsCancellationRequested)
+                await ReloadInventoryAndDropsAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // Scan superseded or window closed
         }
         catch (Exception ex)
         {
-            lblStatus.Text = $"Ошибка загрузки ТП Steam: {ex.Message}";
+            if (!IsDisposed)
+                lblStatus.Text = $"Ошибка загрузки ТП Steam: {ex.Message}";
         }
         finally
         {
-            if (!IsDisposed) btnRefresh.Enabled = true;
+            if (!IsDisposed)
+                btnRefresh.Enabled = true;
         }
     }
 
-    private async Task ReloadInventoryAndDropsAsync()
+    private async Task ReloadInventoryAndDropsAsync(CancellationToken ct)
     {
+        if (IsDisposed) return;
         lblStatus.Text = "Чтение инвентаря Steam...";
-        var (rows, sourceLabel) = await MarketScanner.LoadInventoryValuationAsync(cache);
+
+        var (rows, sourceLabel) = await MarketScanner.LoadInventoryValuationAsync(cache, ct);
+        if (IsDisposed || ct.IsCancellationRequested) return;
+
         allInventoryRows = rows;
         RefreshInventoryGrid();
         ReloadDropHistory();
@@ -432,7 +379,11 @@ public class MarketForm : Form
 
         IEnumerable<InventoryValuationRow> q = allInventoryRows;
         if (!string.IsNullOrEmpty(query))
-            q = q.Where(r => r.Name.Contains(query, StringComparison.OrdinalIgnoreCase) || r.Rarity.Contains(query, StringComparison.OrdinalIgnoreCase));
+        {
+            q = q.Where(r =>
+                r.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                r.Rarity.Contains(query, StringComparison.OrdinalIgnoreCase));
+        }
 
         q = filterIdx switch
         {
@@ -445,7 +396,7 @@ public class MarketForm : Form
         Func<InventoryValuationRow, object> keySelector = sortColumn switch
         {
             nameof(InventoryValuationRow.Name) => r => r.Name,
-            nameof(InventoryValuationRow.Rarity) => r => GetRarityRank(r.Rarity),
+            nameof(InventoryValuationRow.Rarity) => r => UiTheme.GetRarityRank(r.Rarity),
             nameof(InventoryValuationRow.Slot) => r => r.Slot,
             nameof(InventoryValuationRow.Quantity) => r => r.Quantity,
             nameof(InventoryValuationRow.DuplicateCount) => r => r.DuplicateCount,
@@ -480,16 +431,15 @@ public class MarketForm : Form
                 protText);
 
             var gridRow = gridInventory.Rows[rowIdx];
-            gridRow.Cells[1].Style.ForeColor = GetRarityColor(r.Rarity);
+            gridRow.Cells[1].Style.ForeColor = UiTheme.GetRarityColor(r.Rarity);
             if (r.IsProtectedFromCraft)
             {
-                gridRow.Cells[9].Style.ForeColor = Color.FromArgb(253, 224, 71);
-                gridRow.Cells[5].Style.ForeColor = Color.FromArgb(52, 211, 153);
+                gridRow.Cells[9].Style.ForeColor = UiTheme.AccentYellow;
+                gridRow.Cells[5].Style.ForeColor = UiTheme.AccentMint;
             }
         }
         gridInventory.ResumeLayout();
 
-        // Update KPI totals across ALL inventory items
         double totalGross = allInventoryRows.Sum(r => r.TotalBuyerValue);
         double totalNet = allInventoryRows.Sum(r => r.TotalSellerNet);
         double dupesNet = allInventoryRows.Sum(r => r.DuplicatesSellerNet);
@@ -517,7 +467,7 @@ public class MarketForm : Form
                 d.TotalAfterDrop,
                 d.UnitBuyerPrice > 0 ? MarketScanner.FormatMoney(d.UnitBuyerPrice, cur) : "Не продаётся",
                 d.UnitSellerNet > 0 ? MarketScanner.FormatMoney(d.UnitSellerNet, cur) : "—");
-            gridDrops.Rows[idx].Cells[2].Style.ForeColor = GetRarityColor(d.Rarity);
+            gridDrops.Rows[idx].Cells[2].Style.ForeColor = UiTheme.GetRarityColor(d.Rarity);
         }
         gridDrops.ResumeLayout();
 
@@ -535,7 +485,10 @@ public class MarketForm : Form
                 string path = MarketScanner.GetLootDropsTsvPath();
                 if (File.Exists(path)) File.Delete(path);
             }
-            catch { }
+            catch
+            {
+                // Ignore IO lock
+            }
             ReloadDropHistory();
         }
     }
@@ -552,26 +505,9 @@ public class MarketForm : Form
         {
             Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
         }
-        catch { }
+        catch
+        {
+            // Ignore shell launch error
+        }
     }
-
-    private static int GetRarityRank(string rarity) => rarity.ToLowerInvariant() switch
-    {
-        var s when s.Contains("legend") => 5,
-        var s when s.Contains("epic") => 4,
-        var s when s.Contains("rare") => 3,
-        var s when s.Contains("uncommon") => 2,
-        var s when s.Contains("common") => 1,
-        _ => 0
-    };
-
-    private static Color GetRarityColor(string rarity) => rarity.ToLowerInvariant() switch
-    {
-        var s when s.Contains("legend") => Color.FromArgb(250, 204, 21),
-        var s when s.Contains("epic") => Color.FromArgb(192, 132, 252),
-        var s when s.Contains("rare") => Color.FromArgb(96, 165, 250),
-        var s when s.Contains("uncommon") => Color.FromArgb(74, 222, 128),
-        var s when s.Contains("unique") => Color.FromArgb(244, 114, 182),
-        _ => Color.FromArgb(203, 213, 225)
-    };
 }

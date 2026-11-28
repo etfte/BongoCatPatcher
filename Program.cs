@@ -1,33 +1,43 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
 namespace BongoCatPatcher;
 
-class Program
+internal static class Program
 {
     [STAThread]
-    static int Main(string[] args)
+    private static int Main(string[] args)
     {
-        Console.OutputEncoding = System.Text.Encoding.UTF8;
+        Console.OutputEncoding = Encoding.UTF8;
 
-        // 1. Steam Launch: Fast & Direct
+        // 1. Steam Launch Hook: автоматическая проверка и восстановление патча после обновлений игры
         if (args.Length > 0 && args[0].Equals("--steam-launch", StringComparison.OrdinalIgnoreCase))
         {
             string? gameExe = args.Length > 1 ? args[1] : null;
-            string[] extraArgs = args.Length > 2 ? args.Skip(2).ToArray() : Array.Empty<string>();
+            string[] extraArgs = args.Length > 2 ? args.Skip(2).ToArray() : [];
 
-            Action<string> log = msg =>
+            static void SafeLog(string msg)
             {
                 try { Console.WriteLine(msg); } catch { }
-            };
+            }
 
-            bool launched = PatcherCore.LaunchGame(gameExe, extraArgs, log);
-            return launched ? 0 : 1;
+            string? resolvedExe = GameLocator.ResolveGameExePath(gameExe, SafeLog);
+            string? asmPath = GameLocator.ResolveAssemblyPath(resolvedExe ?? gameExe);
+            if (!string.IsNullOrEmpty(asmPath) && File.Exists(asmPath) && !PatcherCore.CheckIfPatched(asmPath))
+            {
+                SafeLog("[*] Обнаружено обновление сборки Bongo Cat — автоматическое переприменение патча...");
+                PatcherCore.ApplyPatch(asmPath, SafeLog, PatchOptions.LoadSaved());
+            }
+
+            return PatcherCore.LaunchGame(resolvedExe ?? gameExe, extraArgs, SafeLog) ? 0 : 1;
         }
 
+        var savedDefaults = PatchOptions.LoadSaved();
         string? customPath = null;
         bool isRestore = false;
         bool isStatusCheck = false;
@@ -40,115 +50,150 @@ class Program
         bool forceCli = false;
         bool forceGui = false;
 
-        bool autoOpenChests = true;
-        bool autoGrantPromos = true;
-        bool autoExchangeDuplicates = true;
-        bool autoClaimPawPass = true;
-        bool marketIntegration = true;
+        bool autoOpenChests = savedDefaults.AutoOpenChests;
+        bool autoGrantPromos = savedDefaults.AutoGrantPromos;
+        bool autoExchangeDuplicates = savedDefaults.AutoExchangeDuplicates;
+        bool autoClaimPawPass = savedDefaults.AutoClaimPawPass;
+        bool marketIntegration = savedDefaults.MarketIntegration;
 
         for (int i = 0; i < args.Length; i++)
         {
-            string arg = args[i].ToLowerInvariant();
-            if (arg is "-h" or "--help")
+            switch (args[i].ToLowerInvariant())
             {
-                PrintBanner();
-                PrintHelp();
-                return 0;
-            }
-            if (arg is "-g" or "--gui") forceGui = true;
-            else if (arg is "--cli") forceCli = true;
-            else if (arg is "-m" or "--market") isMarketScan = true;
-            else if (arg is "--market-gui") isOpenMarketGui = true;
-            else if (arg is "-w" or "--watch") isWatch = true;
-            else if (arg is "-r" or "--restore" or "--uninstall") isRestore = true;
-            else if (arg is "-s" or "--status" or "--check") isStatusCheck = true;
-            else if (arg is "-l" or "--launch") isLaunch = true;
-            else if (arg is "--install-steam-hook") isInstallSteamHook = true;
-            else if (arg is "--remove-steam-hook") isRemoveSteamHook = true;
-            else if (arg is "--no-auto-chest") autoOpenChests = false;
-            else if (arg is "--auto-chest") autoOpenChests = true;
-            else if (arg is "--no-auto-promo") autoGrantPromos = false;
-            else if (arg is "--auto-promo") autoGrantPromos = true;
-            else if (arg is "--no-auto-exchange") autoExchangeDuplicates = false;
-            else if (arg is "--auto-exchange") autoExchangeDuplicates = true;
-            else if (arg is "--no-auto-pawpass") autoClaimPawPass = false;
-            else if (arg is "--auto-pawpass") autoClaimPawPass = true;
-            else if (arg is "--no-market-guard") marketIntegration = false;
-            else if (arg is "--market-guard") marketIntegration = true;
-            else if (arg is "-p" or "--path")
-            {
-                if (i + 1 < args.Length)
-                {
-                    customPath = args[++i];
-                }
-                else
-                {
-                    Console.ForegroundColor = ConsoleColor.Red;
-                    Console.WriteLine("[-] Ошибка: параметр --path требует указания пути.");
-                    Console.ResetColor();
-                    return 1;
-                }
+                case "-h" or "--help":
+                    PrintBanner();
+                    PrintHelp();
+                    return 0;
+                case "-g" or "--gui":
+                    forceGui = true;
+                    break;
+                case "--cli":
+                    forceCli = true;
+                    break;
+                case "-m" or "--market":
+                    isMarketScan = true;
+                    break;
+                case "--market-gui":
+                    isOpenMarketGui = true;
+                    break;
+                case "-w" or "--watch":
+                    isWatch = true;
+                    break;
+                case "-r" or "--restore" or "--uninstall":
+                    isRestore = true;
+                    break;
+                case "-s" or "--status" or "--check":
+                    isStatusCheck = true;
+                    break;
+                case "-l" or "--launch":
+                    isLaunch = true;
+                    break;
+                case "--install-steam-hook":
+                    isInstallSteamHook = true;
+                    break;
+                case "--remove-steam-hook":
+                    isRemoveSteamHook = true;
+                    break;
+                case "--no-auto-chest":
+                    autoOpenChests = false;
+                    break;
+                case "--auto-chest":
+                    autoOpenChests = true;
+                    break;
+                case "--no-auto-promo":
+                    autoGrantPromos = false;
+                    break;
+                case "--auto-promo":
+                    autoGrantPromos = true;
+                    break;
+                case "--no-auto-exchange":
+                    autoExchangeDuplicates = false;
+                    break;
+                case "--auto-exchange":
+                    autoExchangeDuplicates = true;
+                    break;
+                case "--no-auto-pawpass":
+                    autoClaimPawPass = false;
+                    break;
+                case "--auto-pawpass":
+                    autoClaimPawPass = true;
+                    break;
+                case "--no-market-guard":
+                    marketIntegration = false;
+                    break;
+                case "--market-guard":
+                    marketIntegration = true;
+                    break;
+                case "-p" or "--path":
+                    if (i + 1 < args.Length)
+                    {
+                        customPath = args[++i];
+                    }
+                    else
+                    {
+                        Console.ForegroundColor = ConsoleColor.Red;
+                        Console.WriteLine("[-] Ошибка: параметр --path требует указания пути.");
+                        Console.ResetColor();
+                        return 1;
+                    }
+                    break;
             }
         }
 
         if (isOpenMarketGui)
         {
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
+            ApplicationConfiguration.Initialize();
             Application.Run(new MarketForm());
             return 0;
         }
 
-        // If no arguments or explicitly asked for GUI, launch Windows Forms UI
         if (forceGui || (args.Length == 0 && !forceCli && !isMarketScan))
         {
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
+            ApplicationConfiguration.Initialize();
             Application.Run(new PatcherForm());
             return 0;
         }
 
         PrintBanner();
 
-        Action<string> logCli = msg =>
+        static void LogCli(string msg)
         {
-            if (msg.StartsWith("[-]")) Console.ForegroundColor = ConsoleColor.Red;
-            else if (msg.StartsWith("[+]") || msg.StartsWith("[V]")) Console.ForegroundColor = ConsoleColor.Green;
-            else if (msg.StartsWith("[!]")) Console.ForegroundColor = ConsoleColor.Yellow;
-            else if (msg.StartsWith("[*]") || msg.StartsWith("[i]")) Console.ForegroundColor = ConsoleColor.Cyan;
-            else Console.ForegroundColor = ConsoleColor.Gray;
+            Console.ForegroundColor = msg switch
+            {
+                _ when msg.StartsWith("[-]", StringComparison.Ordinal) => ConsoleColor.Red,
+                _ when msg.StartsWith("[+]", StringComparison.Ordinal) || msg.StartsWith("[V]", StringComparison.Ordinal) => ConsoleColor.Green,
+                _ when msg.StartsWith("[!]", StringComparison.Ordinal) => ConsoleColor.Yellow,
+                _ when msg.StartsWith("[*]", StringComparison.Ordinal) || msg.StartsWith("[i]", StringComparison.Ordinal) => ConsoleColor.Cyan,
+                _ => ConsoleColor.Gray
+            };
 
             Console.WriteLine(msg);
             Console.ResetColor();
-        };
+        }
 
         if (isMarketScan)
-        {
-            return RunMarketScanCli(logCli);
-        }
+            return RunMarketScanCli(LogCli);
 
         if (isInstallSteamHook)
         {
             string currentExe = Environment.ProcessPath ?? Application.ExecutablePath;
-            return SteamIntegration.InstallSteamLaunchHook(currentExe, logCli) ? 0 : 1;
+            return SteamIntegration.InstallSteamLaunchHook(currentExe, LogCli) ? 0 : 1;
         }
 
         if (isRemoveSteamHook)
-        {
-            return SteamIntegration.RemoveSteamLaunchHook(logCli) ? 0 : 1;
-        }
+            return SteamIntegration.RemoveSteamLaunchHook(LogCli) ? 0 : 1;
 
         if (isLaunch)
         {
-            string? gameExe = PatcherCore.ResolveGameExePath(customPath, logCli);
-            return PatcherCore.LaunchGame(gameExe, null, logCli) ? 0 : 1;
+            string? gameExe = PatcherCore.ResolveGameExePath(customPath, LogCli);
+            return PatcherCore.LaunchGame(gameExe, null, LogCli) ? 0 : 1;
         }
 
-        string? assemblyPath = PatcherCore.ResolveAssemblyPath(customPath, logCli);
+        string? assemblyPath = PatcherCore.ResolveAssemblyPath(customPath, LogCli);
         if (assemblyPath == null || !File.Exists(assemblyPath))
         {
-            logCli("[-] Не удалось найти файл Assembly-CSharp.dll!");
-            logCli("    Укажите путь вручную с помощью параметра: --path \"<путь к папке BongoCat>\"");
+            LogCli("[-] Не удалось найти файл Assembly-CSharp.dll!");
+            LogCli("    Укажите путь вручную с помощью параметра: --path \"<путь к папке BongoCat>\"");
             return 1;
         }
 
@@ -158,60 +203,56 @@ class Program
         if (isStatusCheck)
         {
             Console.WriteLine();
-            logCli($"[STATUS] Сборка: {(status.IsPatched ? "ПРОПАТЧЕНА (все скины, экипировка и PawPass разблокированы)" : "ОРИГИНАЛЬНАЯ / ЧИСТАЯ")}");
-            logCli($"[STATUS] Авто-открытие сундуков 24/7: {(status.AutoOpenChests ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
-            logCli($"[STATUS] Авто-выдача промо-предметов Steam: {(status.AutoGrantPromos ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
-            logCli($"[STATUS] Авто-крафт дубликатов (10 -> выше): {(status.AutoExchangeDuplicates ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
-            logCli($"[STATUS] Авто-сбор наград PawPass: {(status.AutoClaimPawPass ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
-            logCli($"[STATUS] Цены ТП в игре, лог дропов и крафт-защита: {(status.MarketIntegration ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
-            bool hookInstalled = SteamIntegration.IsSteamHookInstalled();
-            logCli($"[STATUS] Steam Launch Hook: {(hookInstalled ? "АКТИВЕН" : "НЕ АКТИВЕН")}");
+            LogCli($"[STATUS] Сборка: {(status.IsPatched ? "ПРОПАТЧЕНА (все скины, экипировка и PawPass разблокированы)" : "ОРИГИНАЛЬНАЯ / ЧИСТАЯ")}");
+            LogCli($"[STATUS] Авто-открытие сундуков 24/7: {(status.AutoOpenChests ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
+            LogCli($"[STATUS] Авто-выдача промо-предметов Steam: {(status.AutoGrantPromos ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
+            LogCli($"[STATUS] Авто-крафт дубликатов (10 -> выше): {(status.AutoExchangeDuplicates ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
+            LogCli($"[STATUS] Авто-сбор наград PawPass: {(status.AutoClaimPawPass ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
+            LogCli($"[STATUS] Цены ТП в игре, лог дропов и крафт-защита: {(status.MarketIntegration ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
+            LogCli($"[STATUS] Steam Launch Hook: {(SteamIntegration.IsSteamHookInstalled() ? "АКТИВЕН" : "НЕ АКТИВЕН")}");
             return 0;
         }
 
         if (isRestore)
-        {
-            return PatcherCore.Restore(assemblyPath, logCli) ? 0 : 1;
-        }
+            return PatcherCore.Restore(assemblyPath, LogCli) ? 0 : 1;
 
         if (isWatch)
         {
-            var cts = new CancellationTokenSource();
-            Console.CancelKeyPress += (s, e) =>
+            using var cts = new CancellationTokenSource();
+            Console.CancelKeyPress += (_, e) =>
             {
                 e.Cancel = true;
                 cts.Cancel();
             };
 
-            logCli("[*] Запуск в режиме защиты от обновлений Steam (нажмите Ctrl+C для выхода)...");
-            PatcherCore.StartWatcher(assemblyPath, logCli, cts.Token, options);
+            LogCli("[*] Запуск в режиме защиты от обновлений Steam (нажмите Ctrl+C для выхода)...");
+            PatcherCore.StartWatcher(assemblyPath, LogCli, cts.Token, options);
             return 0;
         }
 
         if (status.IsPatched)
-        {
-            logCli("[!] Сборка уже пропатчена. Применяем актуальную конфигурацию модулей...");
-        }
+            LogCli("[!] Сборка уже пропатчена. Применяем актуальную конфигурацию модулей...");
 
-        bool success = PatcherCore.ApplyPatch(assemblyPath, logCli, options);
-        if (success)
+        if (PatcherCore.ApplyPatch(assemblyPath, LogCli, options))
         {
             Console.WriteLine();
-            logCli($"[V] Патч успешно применён! Активно модулей: {PatcherCore.GetPatchStatus(assemblyPath).EnabledAutomationsCount}/5.");
+            LogCli($"[V] Патч успешно применён! Активно модулей: {PatcherCore.GetPatchStatus(assemblyPath).EnabledAutomationsCount}/5.");
             return 0;
         }
 
         return 1;
     }
 
-    static int RunMarketScanCli(Action<string> log)
+    private static int RunMarketScanCli(Action<string> log)
     {
         try
         {
+            var sw = Stopwatch.StartNew();
             var cache = MarketScanner.LoadCache();
             var cur = MarketScanner.GetCurrencyById(cache.CurrencyId);
             cache = MarketScanner.RefreshMarketPricesAsync(cache, cur, msg => log($"[*] {msg}")).GetAwaiter().GetResult();
             var (rows, src) = MarketScanner.LoadInventoryValuationAsync(cache).GetAwaiter().GetResult();
+            sw.Stop();
 
             double gross = rows.Sum(r => r.TotalBuyerValue);
             double net = rows.Sum(r => r.TotalSellerNet);
@@ -219,6 +260,7 @@ class Program
             int protectedCount = rows.Count(r => r.IsProtectedFromCraft);
 
             Console.WriteLine();
+            log($"[+] Время сканирования и оценки: {sw.Elapsed.TotalSeconds:F2} сек.");
             log($"[+] Источник инвентаря: {src}");
             log($"[+] Полная стоимость по ценам ТП: {MarketScanner.FormatMoney(gross, cur)}");
             log($"[+] Чистыми на кошелёк Steam (-13%): {MarketScanner.FormatMoney(net, cur)}");
@@ -228,7 +270,7 @@ class Program
             Console.WriteLine("\nТоп-10 самых дорогих предметов вашего инвентаря:");
             foreach (var r in rows.Where(x => x.Marketable).OrderByDescending(x => x.TotalBuyerValue).Take(10))
             {
-                string tag = r.IsProtectedFromCraft ? " [ЗАЩИЩЁН]" : "";
+                string tag = r.IsProtectedFromCraft ? " [ЗАЩИЩЁН]" : string.Empty;
                 Console.WriteLine($"  • {r.Name} x{r.Quantity} ({r.Rarity}) — {MarketScanner.FormatMoney(r.UnitBuyerPrice, cur)} / шт. | Всего: {MarketScanner.FormatMoney(r.TotalBuyerValue, cur)}{tag}");
             }
 
@@ -237,10 +279,9 @@ class Program
             {
                 Console.WriteLine($"\nПоследние дропы из лога ({drops.Count} шт., всего чистыми {MarketScanner.FormatMoney(drops.Sum(d => d.UnitSellerNet), cur)}):");
                 foreach (var d in drops.Take(5))
-                {
                     Console.WriteLine($"  [{d.Timestamp}] {d.ItemName} ({d.Rarity}) — {MarketScanner.FormatMoney(d.UnitBuyerPrice, cur)}");
-                }
             }
+
             return 0;
         }
         catch (Exception ex)
@@ -250,7 +291,7 @@ class Program
         }
     }
 
-    static void PrintBanner()
+    private static void PrintBanner()
     {
         Console.ForegroundColor = ConsoleColor.Magenta;
         Console.WriteLine(@"
@@ -262,7 +303,7 @@ class Program
         Console.ResetColor();
     }
 
-    static void PrintHelp()
+    private static void PrintHelp()
     {
         Console.WriteLine("Использование: BongoCatPatcher [ОПЦИИ]");
         Console.WriteLine();
@@ -272,18 +313,18 @@ class Program
         Console.WriteLine("  -m, --market              Сканировать цены ТП Steam и оценить инвентарь в консоли");
         Console.WriteLine("  --cli                     Принудительный режим командной строки");
         Console.WriteLine("  -l, --launch              Запустить Bongo Cat напрямую");
-        Console.WriteLine("  --steam-launch <exe>      Режим запуска для Steam Launch Options");
+        Console.WriteLine("  --steam-launch <exe>      Режим запуска для Steam Launch Options (с авто-проверкой патча)");
         Console.WriteLine("  --install-steam-hook      Привязать запуск через утилиту в Steam");
         Console.WriteLine("  --remove-steam-hook       Удалить привязку из Steam");
         Console.WriteLine("  -p, --path <путь>         Указать путь к папке игры или к Assembly-CSharp.dll");
         Console.WriteLine("  -s, --status              Проверить статус сборки и всех 5 модулей");
         Console.WriteLine("  -r, --restore             Восстановить оригинальную сборку из резервной копии");
         Console.WriteLine("  -w, --watch               Запустить Steam Update Guardian (мониторинг)");
-        Console.WriteLine("  --no-auto-chest           Отключить авто-открытие сундуков 24/7");
-        Console.WriteLine("  --no-auto-promo           Отключить авто-выдачу секретных промо-предметов Steam");
-        Console.WriteLine("  --no-auto-exchange        Отключить авто-крафт дубликатов (10 -> редкость выше)");
-        Console.WriteLine("  --no-auto-pawpass         Отключить авто-сбор достигнутых наград PawPass");
-        Console.WriteLine("  --no-market-guard         Отключить внутриигровые цены ТП, лог дропов и крафт-защиту");
+        Console.WriteLine("  --auto-chest / --no-auto-chest       Включить/отключить авто-открытие сундуков 24/7");
+        Console.WriteLine("  --auto-promo / --no-auto-promo       Включить/отключить авто-выдачу промо-предметов Steam");
+        Console.WriteLine("  --auto-exchange / --no-auto-exchange Включить/отключить авто-крафт дубликатов");
+        Console.WriteLine("  --auto-pawpass / --no-auto-pawpass   Включить/отключить авто-сбор наград PawPass");
+        Console.WriteLine("  --market-guard / --no-market-guard   Включить/отключить цены ТП, лог дропов и крафт-защиту");
         Console.WriteLine("  -h, --help                Показать эту справку");
     }
 }
