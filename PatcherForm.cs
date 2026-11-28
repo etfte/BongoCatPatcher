@@ -15,6 +15,7 @@ public class PatcherForm : Form
     private Label lblStatus = null!;
     private Button btnLaunch = null!;
     private Button btnPatch = null!;
+    private Button btnMarket = null!;
     private Button btnRestore = null!;
     private Button btnSteamHook = null!;
     private Button btnMods = null!;
@@ -25,6 +26,7 @@ public class PatcherForm : Form
     private CheckBox chkAutoPromo = null!;
     private CheckBox chkAutoExchange = null!;
     private CheckBox chkAutoPawPass = null!;
+    private CheckBox chkMarketGuard = null!;
 
     private string? currentAssemblyPath;
     private CancellationTokenSource? watcherCts;
@@ -37,9 +39,9 @@ public class PatcherForm : Form
 
     private void InitializeComponents()
     {
-        Text = "Bongo Cat Assembly Patcher";
-        Size = new Size(840, 680);
-        MinimumSize = new Size(760, 590);
+        Text = "Bongo Cat Assembly Patcher & Steam Market Scanner";
+        Size = new Size(880, 720);
+        MinimumSize = new Size(780, 620);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(24, 24, 27);
         ForeColor = Color.FromArgb(244, 244, 245);
@@ -56,7 +58,7 @@ public class PatcherForm : Form
 
         var lblTitle = new Label
         {
-            Text = "🐱 Bongo Cat Assembly Patcher",
+            Text = "🐱 Bongo Cat Patcher & Market Scanner",
             Font = new Font("Segoe UI", 15f, FontStyle.Bold),
             ForeColor = Color.FromArgb(167, 139, 250),
             AutoSize = true,
@@ -65,7 +67,7 @@ public class PatcherForm : Form
 
         var lblSubtitle = new Label
         {
-            Text = "Все скины, промо-предметы Steam, авто-сундуки, авто-крафт и PawPass (без накрутки монет)",
+            Text = "Разблокировка скинов, авто-фарм Steam, сканер цен Торговой площадки и защита дорогих вещей",
             Font = new Font("Segoe UI", 9f),
             ForeColor = Color.FromArgb(161, 161, 170),
             AutoSize = true,
@@ -81,7 +83,7 @@ public class PatcherForm : Form
             AutoSize = false,
             TextAlign = ContentAlignment.MiddleCenter,
             Size = new Size(225, 34),
-            Location = new Point(585, 20),
+            Location = new Point(625, 20),
             Anchor = AnchorStyles.Top | AnchorStyles.Right
         };
 
@@ -108,7 +110,7 @@ public class PatcherForm : Form
         txtPath = new TextBox
         {
             Location = new Point(18, 30),
-            Width = 660,
+            Width = 700,
             Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             BackColor = Color.FromArgb(39, 39, 42),
             ForeColor = Color.FromArgb(228, 228, 231),
@@ -119,7 +121,7 @@ public class PatcherForm : Form
         var btnBrowse = new Button
         {
             Text = "Обзор...",
-            Location = new Point(690, 28),
+            Location = new Point(730, 28),
             Size = new Size(110, 27),
             Anchor = AnchorStyles.Top | AnchorStyles.Right,
             BackColor = Color.FromArgb(63, 63, 70),
@@ -133,44 +135,52 @@ public class PatcherForm : Form
         pnlPath.Controls.Add(txtPath);
         pnlPath.Controls.Add(btnBrowse);
 
-        // Modular automation options section (2x2 grid)
+        // Modular automation options section (3 rows x 2 cols)
         var pnlOptions = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 68,
+            Height = 96,
             ColumnCount = 2,
-            RowCount = 2,
+            RowCount = 3,
             Padding = new Padding(16, 2, 16, 4)
         };
         pnlOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
         pnlOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
-        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
-        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 33.3f));
+        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 33.3f));
+        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 33.3f));
 
         chkAutoChest = CreateOptionCheckBox("📦 Авто-открытие сундуков 24/7 (по таймеру за тапы)");
         chkAutoPromo = CreateOptionCheckBox("🎁 Авто-выдача секретных промо-предметов и кодов в Steam");
         chkAutoExchange = CreateOptionCheckBox("♻️ Авто-крафт дубликатов (10 лишних ➔ редкость выше)");
         chkAutoPawPass = CreateOptionCheckBox("🐾 Авто-сбор достигнутых наград сезона PawPass");
+        chkMarketGuard = CreateOptionCheckBox("💰 Цены ТП в игре, лог дропов и защита дорогих скинов от крафта");
+        chkMarketGuard.ForeColor = Color.FromArgb(253, 224, 71);
 
         pnlOptions.Controls.Add(chkAutoChest, 0, 0);
         pnlOptions.Controls.Add(chkAutoPromo, 1, 0);
         pnlOptions.Controls.Add(chkAutoExchange, 0, 1);
         pnlOptions.Controls.Add(chkAutoPawPass, 1, 1);
+        pnlOptions.Controls.Add(chkMarketGuard, 0, 2);
+        pnlOptions.SetColumnSpan(chkMarketGuard, 2);
 
         // Buttons section
         var pnlButtons = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 90,
+            Height = 94,
             Padding = new Padding(16, 4, 16, 4),
             AutoScroll = false
         };
 
-        btnLaunch = CreateButton("🎮 Запустить Bongo Cat", Color.FromArgb(16, 185, 129), 200, 36);
+        btnLaunch = CreateButton("🎮 Запустить Bongo Cat", Color.FromArgb(16, 185, 129), 195, 36);
         btnLaunch.Click += OnLaunchClicked;
 
         btnPatch = CreateButton("🚀 Применить патч", Color.FromArgb(34, 197, 94), 160, 36);
         btnPatch.Click += OnPatchClicked;
+
+        btnMarket = CreateButton("💰 Рынок и Лут Steam", Color.FromArgb(217, 119, 6), 195, 36);
+        btnMarket.Click += OnMarketClicked;
 
         btnRestore = CreateButton("🔄 Восстановить", Color.FromArgb(239, 68, 68), 140, 36);
         btnRestore.Click += OnRestoreClicked;
@@ -189,8 +199,8 @@ public class PatcherForm : Form
 
         pnlButtons.Controls.AddRange(new Control[]
         {
-            btnLaunch, btnPatch, btnRestore, btnSteamHook,
-            btnWatch, btnMods, btnGameDir
+            btnLaunch, btnPatch, btnMarket, btnRestore,
+            btnSteamHook, btnWatch, btnMods, btnGameDir
         });
 
         // Log section
@@ -240,7 +250,8 @@ public class PatcherForm : Form
         AutoOpenChests: chkAutoChest.Checked,
         AutoGrantPromos: chkAutoPromo.Checked,
         AutoExchangeDuplicates: chkAutoExchange.Checked,
-        AutoClaimPawPass: chkAutoPawPass.Checked);
+        AutoClaimPawPass: chkAutoPawPass.Checked,
+        MarketIntegration: chkMarketGuard.Checked);
 
     private Button CreateButton(string text, Color backColor, int width, int height)
     {
@@ -286,6 +297,9 @@ public class PatcherForm : Form
                 chkAutoPromo.Checked = status.AutoGrantPromos;
                 chkAutoExchange.Checked = status.AutoExchangeDuplicates;
                 chkAutoPawPass.Checked = status.AutoClaimPawPass;
+                // Если сборка была пропатчена до добавления MarketIntegration, оставляем галочку включенной по умолчанию
+                if (status.MarketIntegration)
+                    chkMarketGuard.Checked = true;
             }
             UpdateStatus(announce: true);
         }
@@ -312,14 +326,15 @@ public class PatcherForm : Form
         if (status.IsPatched)
         {
             int count = status.EnabledAutomationsCount;
-            lblStatus.Text = count > 0 ? $"✔ ПАТЧ + АВТО ({count}/4)" : "✔ ПРОПАТЧЕНА";
+            lblStatus.Text = count > 0 ? $"✔ ПАТЧ + МОДУЛИ ({count}/5)" : "✔ ПРОПАТЧЕНА";
             lblStatus.BackColor = Color.FromArgb(16, 185, 129);
             if (announce)
             {
                 Log($"[i] Статус: Сборка пропатчена (Сундуки: {(status.AutoOpenChests ? "ВКЛ" : "ВЫКЛ")}, " +
                     $"Промо: {(status.AutoGrantPromos ? "ВКЛ" : "ВЫКЛ")}, " +
                     $"Крафт: {(status.AutoExchangeDuplicates ? "ВКЛ" : "ВЫКЛ")}, " +
-                    $"PawPass: {(status.AutoClaimPawPass ? "ВКЛ" : "ВЫКЛ")}).");
+                    $"PawPass: {(status.AutoClaimPawPass ? "ВКЛ" : "ВЫКЛ")}, " +
+                    $"ТП-защита: {(status.MarketIntegration ? "ВКЛ" : "ВЫКЛ")}).");
             }
         }
         else
@@ -345,6 +360,12 @@ public class PatcherForm : Form
             btnSteamHook.BackColor = Color.FromArgb(139, 92, 246);
             btnSteamHook.Text = "⚡ Интеграция в Steam";
         }
+    }
+
+    private void OnMarketClicked(object? sender, EventArgs e)
+    {
+        using var marketForm = new MarketForm();
+        marketForm.ShowDialog(this);
     }
 
     private void OnLaunchClicked(object? sender, EventArgs e)
@@ -435,7 +456,8 @@ public class PatcherForm : Form
                 $"• Авто-сундуки 24/7: {(options.AutoOpenChests ? "ВКЛ" : "ВЫКЛ")}\n" +
                 $"• Секретные промо-предметы Steam: {(options.AutoGrantPromos ? "ВКЛ" : "ВЫКЛ")}\n" +
                 $"• Авто-крафт дубликатов (10 ➔ выше): {(options.AutoExchangeDuplicates ? "ВКЛ" : "ВЫКЛ")}\n" +
-                $"• Авто-сбор наград PawPass: {(options.AutoClaimPawPass ? "ВКЛ" : "ВЫКЛ")}",
+                $"• Авто-сбор наград PawPass: {(options.AutoClaimPawPass ? "ВКЛ" : "ВЫКЛ")}\n" +
+                $"• Цены ТП, лог дропов и защита скинов: {(options.MarketIntegration ? "ВКЛ" : "ВЫКЛ")}",
                 "Успех",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);

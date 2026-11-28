@@ -16,20 +16,23 @@ public record PatchOptions(
     bool AutoOpenChests = true,
     bool AutoGrantPromos = true,
     bool AutoExchangeDuplicates = true,
-    bool AutoClaimPawPass = true);
+    bool AutoClaimPawPass = true,
+    bool MarketIntegration = true);
 
 public record PatchStatus(
     bool IsPatched,
     bool AutoOpenChests,
     bool AutoGrantPromos,
     bool AutoExchangeDuplicates,
-    bool AutoClaimPawPass)
+    bool AutoClaimPawPass,
+    bool MarketIntegration = false)
 {
     public int EnabledAutomationsCount =>
         (AutoOpenChests ? 1 : 0) +
         (AutoGrantPromos ? 1 : 0) +
         (AutoExchangeDuplicates ? 1 : 0) +
-        (AutoClaimPawPass ? 1 : 0);
+        (AutoClaimPawPass ? 1 : 0) +
+        (MarketIntegration ? 1 : 0);
 }
 
 public static class PatcherCore
@@ -204,8 +207,9 @@ public static class PatcherCore
             bool autoPromo = promoType?.Methods.Any(m => m.Name == "TryAutoGrantPromos") == true;
             bool autoExchange = exchangeType?.Methods.Any(m => m.Name == "TryAutoExchangeDuplicates") == true;
             bool autoPawPass = pawPassType?.Methods.Any(m => m.Name == "TryAutoClaimPawPass") == true;
+            bool marketInt = module.Types.Any(t => t.FullName == "BongoCat.BongoMarketHelper");
 
-            return new PatchStatus(true, autoChest, autoPromo, autoExchange, autoPawPass);
+            return new PatchStatus(true, autoChest, autoPromo, autoExchange, autoPawPass, marketInt);
         }
         catch
         {
@@ -512,6 +516,12 @@ public static class PatcherCore
             PatchAutoClaimPawPass(module, resolver, log);
         }
 
+        // 12. Интеграция со сканером цен ТП Steam: защита дорогих скинов от крафта, цены в тултипах и логгер дропов
+        if (options.MarketIntegration)
+        {
+            PatchMarketIntegration(module, resolver, log);
+        }
+
         try
         {
             assembly.Write();
@@ -589,11 +599,15 @@ public static class PatcherCore
             git.GenericArguments.Add(arg);
         }
 
-        TypeReference retType = openMethodDef.ReturnType is GenericParameter gpRet && gpRet.Type == GenericParameterType.Type
-            ? openTypeRef.GenericParameters[gpRet.Position]
-            : module.ImportReference(openMethodDef.ReturnType);
+        TypeReference MapType(TypeReference t) => t switch
+        {
+            GenericParameter gp when gp.Type == GenericParameterType.Type => openTypeRef.GenericParameters[gp.Position],
+            ByReferenceType br => new ByReferenceType(MapType(br.ElementType)),
+            ArrayType arr => new ArrayType(MapType(arr.ElementType), arr.Rank),
+            _ => module.ImportReference(t)
+        };
 
-        var methodRef = new MethodReference(openMethodDef.Name, retType, git)
+        var methodRef = new MethodReference(openMethodDef.Name, MapType(openMethodDef.ReturnType), git)
         {
             HasThis = openMethodDef.HasThis,
             ExplicitThis = openMethodDef.ExplicitThis,
@@ -602,10 +616,7 @@ public static class PatcherCore
 
         foreach (var p in openMethodDef.Parameters)
         {
-            TypeReference pType = p.ParameterType is GenericParameter gp && gp.Type == GenericParameterType.Type
-                ? openTypeRef.GenericParameters[gp.Position]
-                : module.ImportReference(p.ParameterType);
-            methodRef.Parameters.Add(new ParameterDefinition(p.Name, p.Attributes, pType));
+            methodRef.Parameters.Add(new ParameterDefinition(p.Name, p.Attributes, MapType(p.ParameterType)));
         }
 
         return methodRef;
@@ -2594,6 +2605,851 @@ public static class PatcherCore
 
         RegisterScheduledCall(dispatcher, mainClaimMethod);
         log?.Invoke("  [+] PawPassManager.TryAutoClaimPawPass -> фоновый авто-сбор достигнутых наград сезона PawPass");
+    }
+
+    private static void PatchMarketIntegration(ModuleDefinition module, DefaultAssemblyResolver resolver, Action<string>? log)
+    {
+        var steamItemRuntimeType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamItemRuntime");
+        var steamIdRefType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamItemIdReference");
+        var catInventoryType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.CatInventory");
+        var itemExchangeType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.ItemExchange");
+        var itemTooltipType = module.Types.FirstOrDefault(t => t.FullName == "UI.Tooltips.ItemTooltip");
+        var newItemPopupType = module.Types.FirstOrDefault(t => t.FullName == "NewItemPopup");
+        var qualityCatType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.SteamJsonParser.QualityCategory");
+
+        if (steamItemRuntimeType == null || steamIdRefType == null || catInventoryType == null ||
+            itemExchangeType == null || itemTooltipType == null || newItemPopupType == null || qualityCatType == null)
+        {
+            log?.Invoke("  [-] Не найдены целевые классы для MarketIntegration.");
+            return;
+        }
+
+        var coreAsm = resolver.Resolve(new AssemblyNameReference("UnityEngine.CoreModule", new Version(0, 0, 0, 0)));
+        var mscorlibAsm = resolver.Resolve(new AssemblyNameReference("mscorlib", new Version(4, 0, 0, 0)));
+        var heathenAsm = resolver.Resolve(new AssemblyNameReference("Heathen.Steamworks", new Version(0, 0, 0, 0)));
+
+        var uObjectType = coreAsm.MainModule.Types.First(t => t.FullName == "UnityEngine.Object");
+        var applicationType = coreAsm.MainModule.Types.First(t => t.FullName == "UnityEngine.Application");
+        var pathType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.IO.Path");
+        var fileType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.IO.File");
+        var dateTimeType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.DateTime");
+        var int32Type = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Int32");
+        var int64Type = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Int64");
+        var stringType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.String");
+        var objectType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Object");
+        var exceptionType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Exception");
+        var openDictType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Collections.Generic.Dictionary`2");
+        var openListType = mscorlibAsm.MainModule.Types.First(t => t.FullName == "System.Collections.Generic.List`1");
+        var itemDataType = heathenAsm.MainModule.Types.First(t => t.FullName == "Heathen.SteamworksIntegration.ItemData");
+
+        var opImplicitRef = module.ImportReference(uObjectType.Methods.First(m => m.Name == "op_Implicit" && m.Parameters.Count == 1));
+        var persistentDataPathRef = module.ImportReference(applicationType.Methods.First(m => m.Name == "get_persistentDataPath" && m.Parameters.Count == 0));
+        var pathCombineRef = module.ImportReference(pathType.Methods.First(m => m.Name == "Combine" && m.Parameters.Count == 2 && m.Parameters[0].ParameterType.FullName == "System.String"));
+        var fileExistsRef = module.ImportReference(fileType.Methods.First(m => m.Name == "Exists" && m.Parameters.Count == 1));
+        var getLastWriteRef = module.ImportReference(fileType.Methods.First(m => m.Name == "GetLastWriteTime" && m.Parameters.Count == 1));
+        var readAllTextRef = module.ImportReference(fileType.Methods.First(m => m.Name == "ReadAllText" && m.Parameters.Count == 1));
+        var writeAllTextRef = module.ImportReference(fileType.Methods.First(m => m.Name == "WriteAllText" && m.Parameters.Count == 2 && m.Parameters[1].ParameterType.FullName == "System.String"));
+
+        var dateTimeRef = module.ImportReference(dateTimeType);
+        var dtNowRef = module.ImportReference(dateTimeType.Methods.First(m => m.Name == "get_Now" && m.Parameters.Count == 0));
+        var dtEqualsRef = module.ImportReference(dateTimeType.Methods.First(m => m.Name == "op_Equality" && m.Parameters.Count == 2));
+
+        var int32ToStringRef = module.ImportReference(int32Type.Methods.First(m => m.Name == "ToString" && m.Parameters.Count == 0));
+        var int64ToStringRef = module.ImportReference(int64Type.Methods.First(m => m.Name == "ToString" && m.Parameters.Count == 0));
+        var objToStringRef = module.ImportReference(objectType.Methods.First(m => m.Name == "ToString" && m.Parameters.Count == 0));
+        var strIsNullOrEmptyRef = module.ImportReference(stringType.Methods.First(m => m.Name == "IsNullOrEmpty" && m.Parameters.Count == 1));
+        var strOpEqRef = module.ImportReference(stringType.Methods.First(m => m.Name == "op_Equality" && m.Parameters.Count == 2));
+        var strConcat2Ref = module.ImportReference(stringType.Methods.First(m => m.Name == "Concat" && m.Parameters.Count == 2 && m.Parameters[0].ParameterType.FullName == "System.String"));
+        var strSplitOptRef = module.ImportReference(stringType.Methods.First(m => m.Name == "Split" && m.Parameters.Count == 2 && m.Parameters[0].ParameterType.FullName == "System.Char"));
+
+        var exceptionRef = module.ImportReference(exceptionType);
+        var getTotalQuantityRef = module.ImportReference(itemDataType.Methods.First(m => m.Name == "GetTotalQuantity" && m.Parameters.Count == 0));
+
+        // Dictionary<string, string>
+        var dictStrStrType = new GenericInstanceType(module.ImportReference(openDictType));
+        dictStrStrType.GenericArguments.Add(module.TypeSystem.String);
+        dictStrStrType.GenericArguments.Add(module.TypeSystem.String);
+        var dictStrStrCtor = MakeHostInstanceGeneric(module, openDictType.Methods.First(m => m.Name == ".ctor" && m.Parameters.Count == 0), module.TypeSystem.String, module.TypeSystem.String);
+        var dictStrStrSet = MakeHostInstanceGeneric(module, openDictType.Methods.First(m => m.Name == "set_Item" && m.Parameters.Count == 2), module.TypeSystem.String, module.TypeSystem.String);
+        var dictStrStrTryGet = MakeHostInstanceGeneric(module, openDictType.Methods.First(m => m.Name == "TryGetValue" && m.Parameters.Count == 2), module.TypeSystem.String, module.TypeSystem.String);
+
+        // Dictionary<string, bool>
+        var dictStrBoolType = new GenericInstanceType(module.ImportReference(openDictType));
+        dictStrBoolType.GenericArguments.Add(module.TypeSystem.String);
+        dictStrBoolType.GenericArguments.Add(module.TypeSystem.Boolean);
+        var dictStrBoolCtor = MakeHostInstanceGeneric(module, openDictType.Methods.First(m => m.Name == ".ctor" && m.Parameters.Count == 0), module.TypeSystem.String, module.TypeSystem.Boolean);
+        var dictStrBoolSet = MakeHostInstanceGeneric(module, openDictType.Methods.First(m => m.Name == "set_Item" && m.Parameters.Count == 2), module.TypeSystem.String, module.TypeSystem.Boolean);
+        var dictStrBoolTryGet = MakeHostInstanceGeneric(module, openDictType.Methods.First(m => m.Name == "TryGetValue" && m.Parameters.Count == 2), module.TypeSystem.String, module.TypeSystem.Boolean);
+
+        // List<SteamItemRuntime>
+        var listRuntimeCountRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == "get_Count"), steamItemRuntimeType);
+        var listRuntimeGetRef = MakeHostInstanceGeneric(module, openListType.Methods.First(m => m.Name == "get_Item"), steamItemRuntimeType);
+
+        // Целевые члены игровых классов
+        var idRefInstField = steamIdRefType.Fields.First(f => f.Name == "Inst" && f.IsStatic);
+        var tryGetItemMethod = steamIdRefType.Methods.First(m => m.Name == "TryGetItem" && m.Parameters.Count == 2);
+        var getIdMethod = steamItemRuntimeType.Methods.First(m => m.Name == "get_Id");
+        var getItemNameMethod = steamItemRuntimeType.Methods.First(m => m.Name == "get_ItemName");
+        var getIsFavMethod = steamItemRuntimeType.Methods.First(m => m.Name == "get_IsFavorite");
+        var runtimeDataField = steamItemRuntimeType.Fields.First(f => f.Name == "RuntimeData");
+        var qualityField = steamItemRuntimeType.Fields.First(f => f.Name == "QualityCategory");
+        var itemSlotField = steamItemRuntimeType.Fields.First(f => f.Name == "ItemSlot");
+        var marketableField = steamItemRuntimeType.Fields.First(f => f.Name == "Marketable");
+        var catInvItemsField = catInventoryType.Fields.First(f => f.Name == "Items");
+
+        EnsurePublic(steamItemRuntimeType);
+        EnsurePublic(steamIdRefType);
+        EnsurePublic(catInventoryType);
+        EnsurePublic(qualityCatType);
+        EnsurePublic(idRefInstField);
+        EnsurePublic(tryGetItemMethod);
+        EnsurePublic(getIdMethod);
+        EnsurePublic(getItemNameMethod);
+        EnsurePublic(getIsFavMethod);
+        EnsurePublic(runtimeDataField);
+        EnsurePublic(qualityField);
+        EnsurePublic(itemSlotField);
+        EnsurePublic(marketableField);
+        EnsurePublic(catInvItemsField);
+
+        var helperType = module.Types.FirstOrDefault(t => t.FullName == "BongoCat.BongoMarketHelper");
+        if (helperType == null)
+        {
+            helperType = new TypeDefinition(
+                "BongoCat",
+                "BongoMarketHelper",
+                TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit,
+                module.TypeSystem.Object);
+
+            var fPrices = new FieldDefinition("Prices", FieldAttributes.Public | FieldAttributes.Static, dictStrStrType);
+            var fProtected = new FieldDefinition("ProtectedItems", FieldAttributes.Public | FieldAttributes.Static, dictStrBoolType);
+            var fLastCfgTime = new FieldDefinition("LastConfigTime", FieldAttributes.Public | FieldAttributes.Static, dateTimeRef);
+            var fCheckThrottle = new FieldDefinition("CheckThrottle", FieldAttributes.Public | FieldAttributes.Static, module.TypeSystem.Int32);
+
+            helperType.Fields.Add(fPrices);
+            helperType.Fields.Add(fProtected);
+            helperType.Fields.Add(fLastCfgTime);
+            helperType.Fields.Add(fCheckThrottle);
+
+            // 1. ReloadConfigIfNeeded()
+            var mReload = new MethodDefinition(
+                "ReloadConfigIfNeeded",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.Void);
+            mReload.Body.InitLocals = true;
+            {
+                var vPath = new VariableDefinition(module.TypeSystem.String);
+                var vFileDt = new VariableDefinition(dateTimeRef);
+                var vNewPrices = new VariableDefinition(dictStrStrType);
+                var vNewProt = new VariableDefinition(dictStrBoolType);
+                var vLines = new VariableDefinition(new ArrayType(module.TypeSystem.String));
+                var vI = new VariableDefinition(module.TypeSystem.Int32);
+                var vParts = new VariableDefinition(new ArrayType(module.TypeSystem.String));
+                mReload.Body.Variables.Add(vPath);
+                mReload.Body.Variables.Add(vFileDt);
+                mReload.Body.Variables.Add(vNewPrices);
+                mReload.Body.Variables.Add(vNewProt);
+                mReload.Body.Variables.Add(vLines);
+                mReload.Body.Variables.Add(vI);
+                mReload.Body.Variables.Add(vParts);
+
+                var il = mReload.Body.GetILProcessor();
+                var retEnd = il.Create(OpCodes.Ret);
+                var resetThrottle = il.Create(OpCodes.Ldc_I4_0);
+
+                il.Emit(OpCodes.Ldsfld, fPrices);
+                il.Emit(OpCodes.Brfalse, resetThrottle);
+                il.Emit(OpCodes.Ldsfld, fCheckThrottle);
+                il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Add);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Stsfld, fCheckThrottle);
+                il.Emit(OpCodes.Ldc_I4_S, (sbyte)15);
+                il.Emit(OpCodes.Blt, retEnd);
+
+                il.Append(resetThrottle);
+                il.Emit(OpCodes.Stsfld, fCheckThrottle);
+
+                var tryStart = il.Create(OpCodes.Call, persistentDataPathRef);
+                var leaveEnd = il.Create(OpCodes.Leave, retEnd);
+                var parseStart = il.Create(OpCodes.Ldloc, vFileDt);
+                var loopBody = il.Create(OpCodes.Ldloc, vLines);
+                var loopNext = il.Create(OpCodes.Ldloc, vI);
+                var loopCond = il.Create(OpCodes.Ldloc, vI);
+
+                il.Append(tryStart);
+                il.Emit(OpCodes.Ldstr, "market_config.tsv");
+                il.Emit(OpCodes.Call, pathCombineRef);
+                il.Emit(OpCodes.Stloc, vPath);
+
+                il.Emit(OpCodes.Ldloc, vPath);
+                il.Emit(OpCodes.Call, fileExistsRef);
+                il.Emit(OpCodes.Brfalse, leaveEnd);
+
+                il.Emit(OpCodes.Ldloc, vPath);
+                il.Emit(OpCodes.Call, getLastWriteRef);
+                il.Emit(OpCodes.Stloc, vFileDt);
+
+                il.Emit(OpCodes.Ldloc, vFileDt);
+                il.Emit(OpCodes.Ldsfld, fLastCfgTime);
+                il.Emit(OpCodes.Call, dtEqualsRef);
+                il.Emit(OpCodes.Brfalse, parseStart);
+                il.Emit(OpCodes.Ldsfld, fPrices);
+                il.Emit(OpCodes.Brtrue, leaveEnd);
+
+                il.Append(parseStart);
+                il.Emit(OpCodes.Stsfld, fLastCfgTime);
+
+                il.Emit(OpCodes.Newobj, dictStrStrCtor);
+                il.Emit(OpCodes.Stloc, vNewPrices);
+                il.Emit(OpCodes.Newobj, dictStrBoolCtor);
+                il.Emit(OpCodes.Stloc, vNewProt);
+
+                il.Emit(OpCodes.Ldloc, vPath);
+                il.Emit(OpCodes.Call, readAllTextRef);
+                il.Emit(OpCodes.Ldc_I4_S, (sbyte)10); // '\n'
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Callvirt, strSplitOptRef);
+                il.Emit(OpCodes.Stloc, vLines);
+                il.Emit(OpCodes.Ldloc, vLines);
+                il.Emit(OpCodes.Brfalse, leaveEnd);
+
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Stloc, vI);
+                il.Emit(OpCodes.Br, loopCond);
+
+                il.Append(loopBody);
+                il.Emit(OpCodes.Ldloc, vI);
+                il.Emit(OpCodes.Ldelem_Ref);
+                il.Emit(OpCodes.Dup);
+                var popSkip = il.Create(OpCodes.Pop);
+                var doSplit = il.Create(OpCodes.Ldc_I4_S, (sbyte)9); // '\t'
+                il.Emit(OpCodes.Brtrue, doSplit);
+                il.Append(popSkip);
+                il.Emit(OpCodes.Br, loopNext);
+
+                il.Append(doSplit);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Callvirt, strSplitOptRef);
+                il.Emit(OpCodes.Stloc, vParts);
+
+                il.Emit(OpCodes.Ldloc, vParts);
+                il.Emit(OpCodes.Brfalse, loopNext);
+                il.Emit(OpCodes.Ldloc, vParts);
+                il.Emit(OpCodes.Ldlen);
+                il.Emit(OpCodes.Conv_I4);
+                il.Emit(OpCodes.Ldc_I4_4);
+                il.Emit(OpCodes.Blt, loopNext);
+
+                il.Emit(OpCodes.Ldloc, vParts);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ldelem_Ref);
+                il.Emit(OpCodes.Ldstr, "ITEM");
+                il.Emit(OpCodes.Call, strOpEqRef);
+                il.Emit(OpCodes.Brfalse, loopNext);
+
+                il.Emit(OpCodes.Ldloc, vNewPrices);
+                il.Emit(OpCodes.Ldloc, vParts);
+                il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Ldelem_Ref);
+                il.Emit(OpCodes.Ldloc, vParts);
+                il.Emit(OpCodes.Ldc_I4_2);
+                il.Emit(OpCodes.Ldelem_Ref);
+                il.Emit(OpCodes.Callvirt, dictStrStrSet);
+
+                il.Emit(OpCodes.Ldloc, vNewProt);
+                il.Emit(OpCodes.Ldloc, vParts);
+                il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Ldelem_Ref);
+                il.Emit(OpCodes.Ldloc, vParts);
+                il.Emit(OpCodes.Ldc_I4_3);
+                il.Emit(OpCodes.Ldelem_Ref);
+                il.Emit(OpCodes.Ldstr, "1");
+                il.Emit(OpCodes.Call, strOpEqRef);
+                il.Emit(OpCodes.Callvirt, dictStrBoolSet);
+
+                il.Append(loopNext);
+                il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Add);
+                il.Emit(OpCodes.Stloc, vI);
+
+                il.Append(loopCond);
+                il.Emit(OpCodes.Ldloc, vLines);
+                il.Emit(OpCodes.Ldlen);
+                il.Emit(OpCodes.Conv_I4);
+                il.Emit(OpCodes.Blt, loopBody);
+
+                il.Emit(OpCodes.Ldloc, vNewPrices);
+                il.Emit(OpCodes.Stsfld, fPrices);
+                il.Emit(OpCodes.Ldloc, vNewProt);
+                il.Emit(OpCodes.Stsfld, fProtected);
+
+                il.Append(leaveEnd);
+                var catchStart = il.Create(OpCodes.Pop);
+                il.Append(catchStart);
+                il.Emit(OpCodes.Leave, retEnd);
+                il.Append(retEnd);
+
+                mReload.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Catch)
+                {
+                    CatchType = exceptionRef,
+                    TryStart = tryStart,
+                    TryEnd = catchStart,
+                    HandlerStart = catchStart,
+                    HandlerEnd = retEnd
+                });
+                mReload.Body.OptimizeMacros();
+                helperType.Methods.Add(mReload);
+            }
+
+            // 2. IsProtectedFromCraft(SteamItemRuntime item) -> bool
+            var mIsProtected = new MethodDefinition(
+                "IsProtectedFromCraft",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.Boolean);
+            mIsProtected.Parameters.Add(new ParameterDefinition("item", ParameterAttributes.None, steamItemRuntimeType));
+            mIsProtected.Body.InitLocals = true;
+            {
+                var vName = new VariableDefinition(module.TypeSystem.String);
+                var vFlag = new VariableDefinition(module.TypeSystem.Boolean);
+                mIsProtected.Body.Variables.Add(vName);
+                mIsProtected.Body.Variables.Add(vFlag);
+
+                var il = mIsProtected.Body.GetILProcessor();
+                var retFalse = il.Create(OpCodes.Ldc_I4_0);
+
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Brfalse, retFalse);
+
+                il.Emit(OpCodes.Call, mReload);
+
+                il.Emit(OpCodes.Ldsfld, fProtected);
+                il.Emit(OpCodes.Brfalse, retFalse);
+
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Callvirt, getItemNameMethod);
+                il.Emit(OpCodes.Stloc, vName);
+                il.Emit(OpCodes.Ldloc, vName);
+                il.Emit(OpCodes.Call, strIsNullOrEmptyRef);
+                il.Emit(OpCodes.Brtrue, retFalse);
+
+                il.Emit(OpCodes.Ldsfld, fProtected);
+                il.Emit(OpCodes.Ldloc, vName);
+                il.Emit(OpCodes.Ldloca, vFlag);
+                il.Emit(OpCodes.Callvirt, dictStrBoolTryGet);
+                il.Emit(OpCodes.Brfalse, retFalse);
+
+                il.Emit(OpCodes.Ldloc, vFlag);
+                il.Emit(OpCodes.Ret);
+
+                il.Append(retFalse);
+                il.Emit(OpCodes.Ret);
+                mIsProtected.Body.OptimizeMacros();
+                helperType.Methods.Add(mIsProtected);
+            }
+
+            // 3. FormatTooltipTitle(SteamItemRuntime item) -> string
+            var mFormatTooltip = new MethodDefinition(
+                "FormatTooltipTitle",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.String);
+            mFormatTooltip.Parameters.Add(new ParameterDefinition("item", ParameterAttributes.None, steamItemRuntimeType));
+            mFormatTooltip.Body.InitLocals = true;
+            {
+                var vName = new VariableDefinition(module.TypeSystem.String);
+                var vPrice = new VariableDefinition(module.TypeSystem.String);
+                var vPrefix = new VariableDefinition(module.TypeSystem.String);
+                mFormatTooltip.Body.Variables.Add(vName);
+                mFormatTooltip.Body.Variables.Add(vPrice);
+                mFormatTooltip.Body.Variables.Add(vPrefix);
+
+                var il = mFormatTooltip.Body.GetILProcessor();
+                var retName = il.Create(OpCodes.Ldloc, vName);
+                var notProt = il.Create(OpCodes.Ldloc, vPrefix);
+
+                il.Emit(OpCodes.Ldarg_0);
+                var checkName = il.Create(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Brtrue, checkName);
+                il.Emit(OpCodes.Ldstr, "");
+                il.Emit(OpCodes.Ret);
+
+                il.Append(checkName);
+                il.Emit(OpCodes.Callvirt, getItemNameMethod);
+                il.Emit(OpCodes.Stloc, vName);
+
+                il.Emit(OpCodes.Call, mReload);
+
+                il.Emit(OpCodes.Ldsfld, fPrices);
+                il.Emit(OpCodes.Brfalse, retName);
+                il.Emit(OpCodes.Ldloc, vName);
+                il.Emit(OpCodes.Call, strIsNullOrEmptyRef);
+                il.Emit(OpCodes.Brtrue, retName);
+
+                il.Emit(OpCodes.Ldsfld, fPrices);
+                il.Emit(OpCodes.Ldloc, vName);
+                il.Emit(OpCodes.Ldloca, vPrice);
+                il.Emit(OpCodes.Callvirt, dictStrStrTryGet);
+                il.Emit(OpCodes.Brfalse, retName);
+                il.Emit(OpCodes.Ldloc, vPrice);
+                il.Emit(OpCodes.Call, strIsNullOrEmptyRef);
+                il.Emit(OpCodes.Brtrue, retName);
+
+                il.Emit(OpCodes.Ldloc, vName);
+                il.Emit(OpCodes.Ldstr, " <color=#34D399>(");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldloc, vPrice);
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Stloc, vPrefix);
+
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Call, mIsProtected);
+                il.Emit(OpCodes.Brfalse, notProt);
+
+                il.Emit(OpCodes.Ldloc, vPrefix);
+                il.Emit(OpCodes.Ldstr, ")</color> <color=#FBBF24>[Защита]</color>");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ret);
+
+                il.Append(notProt);
+                il.Emit(OpCodes.Ldstr, ")</color>");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ret);
+
+                il.Append(retName);
+                il.Emit(OpCodes.Ret);
+                mFormatTooltip.Body.OptimizeMacros();
+                helperType.Methods.Add(mFormatTooltip);
+            }
+
+            // 4. AppendPopupPrice(string baseTitle, SteamItemRuntime item) -> string
+            var mAppendPopup = new MethodDefinition(
+                "AppendPopupPrice",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.String);
+            mAppendPopup.Parameters.Add(new ParameterDefinition("baseTitle", ParameterAttributes.None, module.TypeSystem.String));
+            mAppendPopup.Parameters.Add(new ParameterDefinition("item", ParameterAttributes.None, steamItemRuntimeType));
+            mAppendPopup.Body.InitLocals = true;
+            {
+                var vName = new VariableDefinition(module.TypeSystem.String);
+                var vPrice = new VariableDefinition(module.TypeSystem.String);
+                mAppendPopup.Body.Variables.Add(vName);
+                mAppendPopup.Body.Variables.Add(vPrice);
+
+                var il = mAppendPopup.Body.GetILProcessor();
+                var retBase = il.Create(OpCodes.Ldarg_0);
+
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Brfalse, retBase);
+
+                il.Emit(OpCodes.Call, mReload);
+                il.Emit(OpCodes.Ldsfld, fPrices);
+                il.Emit(OpCodes.Brfalse, retBase);
+
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Callvirt, getItemNameMethod);
+                il.Emit(OpCodes.Stloc, vName);
+                il.Emit(OpCodes.Ldloc, vName);
+                il.Emit(OpCodes.Call, strIsNullOrEmptyRef);
+                il.Emit(OpCodes.Brtrue, retBase);
+
+                il.Emit(OpCodes.Ldsfld, fPrices);
+                il.Emit(OpCodes.Ldloc, vName);
+                il.Emit(OpCodes.Ldloca, vPrice);
+                il.Emit(OpCodes.Callvirt, dictStrStrTryGet);
+                il.Emit(OpCodes.Brfalse, retBase);
+                il.Emit(OpCodes.Ldloc, vPrice);
+                il.Emit(OpCodes.Call, strIsNullOrEmptyRef);
+                il.Emit(OpCodes.Brtrue, retBase);
+
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldstr, " • <color=#34D399>");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldloc, vPrice);
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldstr, "</color>");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ret);
+
+                il.Append(retBase);
+                il.Emit(OpCodes.Ret);
+                mAppendPopup.Body.OptimizeMacros();
+                helperType.Methods.Add(mAppendPopup);
+            }
+
+            // 5. LogLootDrop(int itemId) -> void
+            var mLogDrop = new MethodDefinition(
+                "LogLootDrop",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.Void);
+            mLogDrop.Parameters.Add(new ParameterDefinition("itemId", ParameterAttributes.None, module.TypeSystem.Int32));
+            mLogDrop.Body.InitLocals = true;
+            {
+                var vRt = new VariableDefinition(steamItemRuntimeType);
+                var vQty = new VariableDefinition(module.TypeSystem.Int64);
+                var vLine = new VariableDefinition(module.TypeSystem.String);
+                var vDropPath = new VariableDefinition(module.TypeSystem.String);
+                mLogDrop.Body.Variables.Add(vRt);
+                mLogDrop.Body.Variables.Add(vQty);
+                mLogDrop.Body.Variables.Add(vLine);
+                mLogDrop.Body.Variables.Add(vDropPath);
+
+                var il = mLogDrop.Body.GetILProcessor();
+                var retEnd = il.Create(OpCodes.Ret);
+                var tryStart = il.Create(OpCodes.Ldsfld, idRefInstField);
+                var leaveEnd = il.Create(OpCodes.Leave, retEnd);
+
+                il.Append(tryStart);
+                il.Emit(OpCodes.Brfalse, leaveEnd);
+                il.Emit(OpCodes.Ldsfld, idRefInstField);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldloca, vRt);
+                il.Emit(OpCodes.Callvirt, tryGetItemMethod);
+                il.Emit(OpCodes.Brfalse, leaveEnd);
+                il.Emit(OpCodes.Ldloc, vRt);
+                il.Emit(OpCodes.Brfalse, leaveEnd);
+
+                il.Emit(OpCodes.Ldloc, vRt);
+                il.Emit(OpCodes.Ldflda, runtimeDataField);
+                il.Emit(OpCodes.Call, getTotalQuantityRef);
+                il.Emit(OpCodes.Stloc, vQty);
+
+                // Собираем TSV-строку последовательными вызовами String.Concat(string, string)
+                il.Emit(OpCodes.Call, dtNowRef);
+                il.Emit(OpCodes.Box, dateTimeRef);
+                il.Emit(OpCodes.Callvirt, objToStringRef);
+                il.Emit(OpCodes.Ldstr, "\t");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+
+                il.Emit(OpCodes.Ldarga, mLogDrop.Parameters[0]);
+                il.Emit(OpCodes.Call, int32ToStringRef);
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldstr, "\t");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+
+                il.Emit(OpCodes.Ldloc, vRt);
+                il.Emit(OpCodes.Callvirt, getItemNameMethod);
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldstr, "\t");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+
+                il.Emit(OpCodes.Ldloc, vRt);
+                il.Emit(OpCodes.Ldfld, qualityField);
+                il.Emit(OpCodes.Box, qualityCatType);
+                il.Emit(OpCodes.Callvirt, objToStringRef);
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldstr, "\t");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+
+                il.Emit(OpCodes.Ldloca, vQty);
+                il.Emit(OpCodes.Call, int64ToStringRef);
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldstr, "\n");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Stloc, vLine);
+
+                il.Emit(OpCodes.Call, persistentDataPathRef);
+                il.Emit(OpCodes.Ldstr, "loot_drops.tsv");
+                il.Emit(OpCodes.Call, pathCombineRef);
+                il.Emit(OpCodes.Stloc, vDropPath);
+
+                var writeNew = il.Create(OpCodes.Ldloc, vDropPath);
+                il.Emit(OpCodes.Ldloc, vDropPath);
+                il.Emit(OpCodes.Call, fileExistsRef);
+                il.Emit(OpCodes.Brfalse, writeNew);
+
+                il.Emit(OpCodes.Ldloc, vDropPath);
+                il.Emit(OpCodes.Ldloc, vDropPath);
+                il.Emit(OpCodes.Call, readAllTextRef);
+                il.Emit(OpCodes.Ldloc, vLine);
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Call, writeAllTextRef);
+                il.Emit(OpCodes.Br, leaveEnd);
+
+                il.Append(writeNew);
+                il.Emit(OpCodes.Ldloc, vLine);
+                il.Emit(OpCodes.Call, writeAllTextRef);
+
+                il.Append(leaveEnd);
+                var catchStart = il.Create(OpCodes.Pop);
+                il.Append(catchStart);
+                il.Emit(OpCodes.Leave, retEnd);
+                il.Append(retEnd);
+
+                mLogDrop.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Catch)
+                {
+                    CatchType = exceptionRef,
+                    TryStart = tryStart,
+                    TryEnd = catchStart,
+                    HandlerStart = catchStart,
+                    HandlerEnd = retEnd
+                });
+                mLogDrop.Body.OptimizeMacros();
+                helperType.Methods.Add(mLogDrop);
+            }
+
+            // 6. ExportInventory(CatInventory inv) -> void
+            var mExportInv = new MethodDefinition(
+                "ExportInventory",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.Void);
+            mExportInv.Parameters.Add(new ParameterDefinition("inv", ParameterAttributes.None, catInventoryType));
+            mExportInv.Body.InitLocals = true;
+            {
+                var vAcc = new VariableDefinition(module.TypeSystem.String);
+                var vIdx = new VariableDefinition(module.TypeSystem.Int32);
+                var vCnt = new VariableDefinition(module.TypeSystem.Int32);
+                var vRt = new VariableDefinition(steamItemRuntimeType);
+                var vQty = new VariableDefinition(module.TypeSystem.Int64);
+                var vId = new VariableDefinition(module.TypeSystem.Int32);
+                mExportInv.Body.Variables.Add(vAcc);
+                mExportInv.Body.Variables.Add(vIdx);
+                mExportInv.Body.Variables.Add(vCnt);
+                mExportInv.Body.Variables.Add(vRt);
+                mExportInv.Body.Variables.Add(vQty);
+                mExportInv.Body.Variables.Add(vId);
+
+                var il = mExportInv.Body.GetILProcessor();
+                var retEnd = il.Create(OpCodes.Ret);
+                var tryStart = il.Create(OpCodes.Ldarg_0);
+                var leaveEnd = il.Create(OpCodes.Leave, retEnd);
+                var loopBody = il.Create(OpCodes.Ldarg_0);
+                var loopNext = il.Create(OpCodes.Ldloc, vIdx);
+                var loopCond = il.Create(OpCodes.Ldloc, vIdx);
+
+                il.Append(tryStart);
+                il.Emit(OpCodes.Call, opImplicitRef);
+                il.Emit(OpCodes.Brfalse, leaveEnd);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, catInvItemsField);
+                il.Emit(OpCodes.Brfalse, leaveEnd);
+
+                il.Emit(OpCodes.Ldstr, "");
+                il.Emit(OpCodes.Stloc, vAcc);
+
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, catInvItemsField);
+                il.Emit(OpCodes.Callvirt, listRuntimeCountRef);
+                il.Emit(OpCodes.Stloc, vCnt);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Stloc, vIdx);
+                il.Emit(OpCodes.Br, loopCond);
+
+                il.Append(loopBody);
+                il.Emit(OpCodes.Ldfld, catInvItemsField);
+                il.Emit(OpCodes.Ldloc, vIdx);
+                il.Emit(OpCodes.Callvirt, listRuntimeGetRef);
+                il.Emit(OpCodes.Stloc, vRt);
+                il.Emit(OpCodes.Ldloc, vRt);
+                il.Emit(OpCodes.Brfalse, loopNext);
+
+                il.Emit(OpCodes.Ldloc, vRt);
+                il.Emit(OpCodes.Ldflda, runtimeDataField);
+                il.Emit(OpCodes.Call, getTotalQuantityRef);
+                il.Emit(OpCodes.Stloc, vQty);
+                il.Emit(OpCodes.Ldloc, vQty);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Conv_I8);
+                il.Emit(OpCodes.Ble, loopNext);
+
+                il.Emit(OpCodes.Ldloc, vRt);
+                il.Emit(OpCodes.Callvirt, getIdMethod);
+                il.Emit(OpCodes.Stloc, vId);
+
+                il.Emit(OpCodes.Ldloc, vAcc);
+                il.Emit(OpCodes.Ldloca, vId);
+                il.Emit(OpCodes.Call, int32ToStringRef);
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldstr, "\t");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+
+                il.Emit(OpCodes.Ldloc, vRt);
+                il.Emit(OpCodes.Callvirt, getItemNameMethod);
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldstr, "\t");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+
+                il.Emit(OpCodes.Ldloc, vRt);
+                il.Emit(OpCodes.Ldfld, qualityField);
+                il.Emit(OpCodes.Box, qualityCatType);
+                il.Emit(OpCodes.Callvirt, objToStringRef);
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldstr, "\t");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+
+                var slotOk = il.Create(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldloc, vRt);
+                il.Emit(OpCodes.Ldfld, itemSlotField);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Brtrue, slotOk);
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ldstr, "");
+                il.Append(slotOk);
+                il.Emit(OpCodes.Ldstr, "\t");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+
+                var mkt0 = il.Create(OpCodes.Ldstr, "0");
+                var mktCat = il.Create(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldloc, vRt);
+                il.Emit(OpCodes.Ldfld, marketableField);
+                il.Emit(OpCodes.Brfalse, mkt0);
+                il.Emit(OpCodes.Ldstr, "1");
+                il.Emit(OpCodes.Br, mktCat);
+                il.Append(mkt0);
+                il.Append(mktCat);
+                il.Emit(OpCodes.Ldstr, "\t");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+
+                var fav0 = il.Create(OpCodes.Ldstr, "0");
+                var favCat = il.Create(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldloc, vRt);
+                il.Emit(OpCodes.Callvirt, getIsFavMethod);
+                il.Emit(OpCodes.Brfalse, fav0);
+                il.Emit(OpCodes.Ldstr, "1");
+                il.Emit(OpCodes.Br, favCat);
+                il.Append(fav0);
+                il.Append(favCat);
+                il.Emit(OpCodes.Ldstr, "\t");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+
+                il.Emit(OpCodes.Ldloca, vQty);
+                il.Emit(OpCodes.Call, int64ToStringRef);
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Ldstr, "\n");
+                il.Emit(OpCodes.Call, strConcat2Ref);
+                il.Emit(OpCodes.Stloc, vAcc);
+
+                il.Append(loopNext);
+                il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Add);
+                il.Emit(OpCodes.Stloc, vIdx);
+
+                il.Append(loopCond);
+                il.Emit(OpCodes.Ldloc, vCnt);
+                il.Emit(OpCodes.Blt, loopBody);
+
+                il.Emit(OpCodes.Call, persistentDataPathRef);
+                il.Emit(OpCodes.Ldstr, "inventory_export.tsv");
+                il.Emit(OpCodes.Call, pathCombineRef);
+                il.Emit(OpCodes.Ldloc, vAcc);
+                il.Emit(OpCodes.Call, writeAllTextRef);
+
+                il.Append(leaveEnd);
+                var catchStart = il.Create(OpCodes.Pop);
+                il.Append(catchStart);
+                il.Emit(OpCodes.Leave, retEnd);
+                il.Append(retEnd);
+
+                mExportInv.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Catch)
+                {
+                    CatchType = exceptionRef,
+                    TryStart = tryStart,
+                    TryEnd = catchStart,
+                    HandlerStart = catchStart,
+                    HandlerEnd = retEnd
+                });
+                mExportInv.Body.OptimizeMacros();
+                helperType.Methods.Add(mExportInv);
+            }
+
+            module.Types.Add(helperType);
+        }
+
+        var isProtectedMethod = helperType.Methods.First(m => m.Name == "IsProtectedFromCraft");
+        var formatTooltipMethod = helperType.Methods.First(m => m.Name == "FormatTooltipTitle");
+        var appendPopupMethod = helperType.Methods.First(m => m.Name == "AppendPopupPrice");
+        var logDropMethod = helperType.Methods.First(m => m.Name == "LogLootDrop");
+        var exportInvMethod = helperType.Methods.First(m => m.Name == "ExportInventory");
+
+        // Хук A: Защита дорогих скинов в ItemExchange.CanSlotDuplicate(SteamItemRuntime item, bool ignoreTab)
+        var canSlotDup = itemExchangeType.Methods.FirstOrDefault(m => m.Name == "CanSlotDuplicate" && m.Parameters.Count == 2);
+        if (canSlotDup?.HasBody == true &&
+            !canSlotDup.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("IsProtectedFromCraft") == true))
+        {
+            canSlotDup.Body.SimplifyMacros();
+            var il = canSlotDup.Body.GetILProcessor();
+            var first = canSlotDup.Body.Instructions[0];
+            il.InsertBefore(first, il.Create(OpCodes.Ldarg_1));
+            il.InsertBefore(first, il.Create(OpCodes.Call, isProtectedMethod));
+            il.InsertBefore(first, il.Create(OpCodes.Brfalse, first));
+            il.InsertBefore(first, il.Create(OpCodes.Ldc_I4_0));
+            il.InsertBefore(first, il.Create(OpCodes.Ret));
+            canSlotDup.Body.OptimizeMacros();
+        }
+
+        // Хук B: Отображение цены и метки защиты при наведении на предмет (ItemTooltip.Show)
+        var showTooltip = itemTooltipType.Methods.FirstOrDefault(m =>
+            m.Name == "Show" && m.Parameters.Count == 3 && m.Parameters[2].ParameterType.FullName == "BongoCat.SteamItemRuntime");
+        if (showTooltip?.HasBody == true)
+        {
+            var callItemName = showTooltip.Body.Instructions.FirstOrDefault(i =>
+                i.OpCode == OpCodes.Callvirt && i.Operand?.ToString()?.Contains("SteamItemRuntime::get_ItemName") == true);
+            if (callItemName != null)
+            {
+                callItemName.OpCode = OpCodes.Call;
+                callItemName.Operand = formatTooltipMethod;
+            }
+        }
+
+        // Хук C: Отображение цены на всплывающем окне дропа (NewItemPopup.InitVisuals)
+        var initVisuals = newItemPopupType.Methods.FirstOrDefault(m => m.Name == "InitVisuals" && m.Parameters.Count == 1);
+        if (initVisuals?.HasBody == true &&
+            !initVisuals.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("AppendPopupPrice") == true))
+        {
+            var setTextCall = initVisuals.Body.Instructions.FirstOrDefault(i =>
+                i.OpCode == OpCodes.Callvirt && i.Operand?.ToString()?.Contains("SetText") == true);
+            if (setTextCall != null)
+            {
+                initVisuals.Body.SimplifyMacros();
+                var il = initVisuals.Body.GetILProcessor();
+                il.InsertBefore(setTextCall, il.Create(OpCodes.Ldarg_1));
+                il.InsertBefore(setTextCall, il.Create(OpCodes.Call, appendPopupMethod));
+                initVisuals.Body.OptimizeMacros();
+            }
+        }
+
+        // Хук D: Запись каждого выпавшего предмета в loot_drops.tsv (NewItemPopup.ShowPopup)
+        var showPopup = newItemPopupType.Methods.FirstOrDefault(m => m.Name == "ShowPopup" && m.Parameters.Count == 1);
+        if (showPopup?.HasBody == true &&
+            !showPopup.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("LogLootDrop") == true))
+        {
+            var afterTryGetRet = showPopup.Body.Instructions.FirstOrDefault(i => i.OpCode == OpCodes.Ret);
+            if (afterTryGetRet?.Next != null)
+            {
+                var target = afterTryGetRet.Next;
+                showPopup.Body.SimplifyMacros();
+                var il = showPopup.Body.GetILProcessor();
+                il.InsertBefore(target, il.Create(OpCodes.Ldarg_1));
+                il.InsertBefore(target, il.Create(OpCodes.Call, logDropMethod));
+                showPopup.Body.OptimizeMacros();
+            }
+        }
+
+        // Хук E: Экспорт снимка реального инвентаря при каждом обновлении CatInventory.HandleInventoryUpdate
+        var handleInvUpdate = catInventoryType.Methods.FirstOrDefault(m => m.Name == "HandleInventoryUpdate");
+        if (handleInvUpdate?.HasBody == true &&
+            !handleInvUpdate.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("ExportInventory") == true))
+        {
+            var finalRet = handleInvUpdate.Body.Instructions.LastOrDefault(i => i.OpCode == OpCodes.Ret);
+            if (finalRet != null)
+            {
+                handleInvUpdate.Body.SimplifyMacros();
+                var il = handleInvUpdate.Body.GetILProcessor();
+                il.InsertBefore(finalRet, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(finalRet, il.Create(OpCodes.Call, exportInvMethod));
+                handleInvUpdate.Body.OptimizeMacros();
+            }
+        }
+
+        // Первичная синхронизация market_config.tsv из кэша патчера (если кэш уже есть)
+        try
+        {
+            var existingCache = MarketScanner.LoadCache();
+            if (existingCache.Prices.Count > 0)
+                MarketScanner.WriteGameConfigTsv(existingCache);
+        }
+        catch { }
+
+        log?.Invoke("  [+] BongoMarketHelper -> защита дорогих скинов от крафта, цены ТП в тултипах и логгер лута активны");
     }
 
     public static void StartWatcher(string assemblyPath, Action<string> log, CancellationToken cancellationToken, PatchOptions? options = null)
