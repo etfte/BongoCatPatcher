@@ -29,6 +29,10 @@ public sealed class AutoPawPassPatch : IPatchModule
         var chestExchangerType = ctx.FindType("Steam.ChestExchanger");
         var steamItemBaseType = ctx.FindType("BongoCat.SteamJsonParser.SteamItemBase");
 
+        // Новые классы праздничного адвент-календаря (v_dec02+)
+        var calLoaderType = ctx.FindType("BongoCat.Calendars.CalendarProgressLoader");
+        var eventCalendarType = ctx.FindType("BongoCat.Calendars.EventCalendar");
+
         if (dispatcher == null || pawPassMgrType == null || pawPassEntityType == null || pawPassMilestoneType == null ||
             pawPassItemType == null || steamExchangeType == null || achievementStatsType == null || steamIdRefType == null ||
             steamItemRuntimeType == null || newItemPopupType == null || catInventoryType == null ||
@@ -38,11 +42,20 @@ public sealed class AutoPawPassPatch : IPatchModule
             return;
         }
 
+        var uObjectType = ctx.CoreModule.MainModule.Types.First(t => t.FullName == "UnityEngine.Object");
+        var resourcesType = ctx.CoreModule.MainModule.Types.First(t => t.FullName == "UnityEngine.Resources");
+        var sysType = ctx.Mscorlib.MainModule.Types.First(t => t.FullName == "System.Type");
         var actionType = ctx.Mscorlib.MainModule.Types.First(t => t.FullName == "System.Action");
         var openAction2Type = ctx.Mscorlib.MainModule.Types.First(t => t.FullName == "System.Action`2");
         var itemDetailType = ctx.Heathen.MainModule.Types.First(t => t.FullName == "Heathen.SteamworksIntegration.ItemDetail");
         var itemDataType = ctx.Heathen.MainModule.Types.First(t => t.FullName == "Heathen.SteamworksIntegration.ItemData");
         var steamUserStatsType = ctx.SteamworksNet.MainModule.Types.First(t => t.FullName == "Steamworks.SteamUserStats");
+
+        var findObjectsAllRef = module.ImportReference(
+            resourcesType.Methods.First(m => m.Name == "FindObjectsOfTypeAll" && !m.HasGenericParameters && m.Parameters.Count == 1));
+        var getTypeFromHandleRef = module.ImportReference(
+            sysType.Methods.First(m => m.Name == "GetTypeFromHandle" && m.Parameters.Count == 1));
+        var uObjectArrayRef = new ArrayType(module.ImportReference(uObjectType));
 
         var actionInvokeRef = module.ImportReference(actionType.Methods.First(m => m.Name == "Invoke" && m.Parameters.Count == 0));
         var itemDetailRef = module.ImportReference(itemDetailType);
@@ -75,7 +88,9 @@ public sealed class AutoPawPassPatch : IPatchModule
         var playablePassesMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "get_PlayablePasses");
         var resolveActivePassMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "ResolveActivePass");
         var tapsForMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "TapsFor" && m.Parameters.Count == 1);
-        var dismissHighlightMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "DismissClaimableHighlight");
+        // В v_dec02 метод DismissClaimableHighlight заменён на UpdateNotifications
+        var updateNotificationsMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "UpdateNotifications" && m.Parameters.Count == 0)
+                                     ?? pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "DismissClaimableHighlight" && m.Parameters.Count == 0);
         var refreshMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "Refresh" && m.Parameters.Count == 0);
 
         var reqTapsField = pawPassEntityType.Fields.FirstOrDefault(f => f.Name == "RequiredTapsPerMilestone");
@@ -106,7 +121,7 @@ public sealed class AutoPawPassPatch : IPatchModule
 
         if (mgrInstanceField == null || mgrInitField == null || mgrClaimingAllField == null || activePassField == null ||
             selectedPassField == null || playablePassesMethod == null || resolveActivePassMethod == null || tapsForMethod == null ||
-            dismissHighlightMethod == null || refreshMethod == null || reqTapsField == null || totalMilestonesMethod == null ||
+            updateNotificationsMethod == null || refreshMethod == null || reqTapsField == null || totalMilestonesMethod == null ||
             freeKeyField == null || premKeyField == null || hasItemMethod == null ||
             freeMilestonesField == null || premMilestonesField == null || isUnclaimedMethod == null || claimExchangeField == null ||
             claimMilestoneMethod == null || canExchangeMethod == null || isConsumableRewardMethod == null || incrementItemsMethod == null ||
@@ -126,7 +141,7 @@ public sealed class AutoPawPassPatch : IPatchModule
         PatchContext.EnsurePublic(playablePassesMethod);
         PatchContext.EnsurePublic(resolveActivePassMethod);
         PatchContext.EnsurePublic(tapsForMethod);
-        PatchContext.EnsurePublic(dismissHighlightMethod);
+        PatchContext.EnsurePublic(updateNotificationsMethod);
         PatchContext.EnsurePublic(refreshMethod);
         PatchContext.EnsurePublic(pawPassEntityType);
         PatchContext.EnsurePublic(reqTapsField);
@@ -163,163 +178,43 @@ public sealed class AutoPawPassPatch : IPatchModule
         var cooldownField = PatchContext.EnsureStaticField(pawPassMgrType, "_autoClaimCooldown", module.TypeSystem.Int32);
         var currentMsField = PatchContext.EnsureStaticField(pawPassMgrType, "_autoClaimCurrent", pawPassMilestoneType);
 
-        // 1. Callback: OnAutoClaimCompleted(bool success, ItemDetail[] rewards)
-        var onCompletedMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "OnAutoClaimCompleted");
-        if (onCompletedMethod == null)
+        // Подготовка доступа к EventCalendar / CalendarProgressLoader (если есть в текущей версии игры)
+        MethodDefinition? getCalendarGetter = null;
+        MethodDefinition? refreshCalBadgesMethod = null;
+        FieldDefinition? calFreeKeyField = null;
+        FieldDefinition? calPremKeyField = null;
+        FieldDefinition? calFreeDaysField = null;
+        FieldDefinition? calPremDaysField = null;
+
+        if (calLoaderType != null && eventCalendarType != null)
         {
-            onCompletedMethod = new MethodDefinition(
-                "OnAutoClaimCompleted",
-                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
-                module.TypeSystem.Void);
-            onCompletedMethod.Parameters.Add(new ParameterDefinition("success", ParameterAttributes.None, module.TypeSystem.Boolean));
-            onCompletedMethod.Parameters.Add(new ParameterDefinition("rewards", ParameterAttributes.None, itemDetailArrayRef));
-            onCompletedMethod.Body.InitLocals = true;
+            var calPrivateField = calLoaderType.Fields.FirstOrDefault(f => f.Name == "_calendar");
+            var refreshBadges = calLoaderType.Methods.FirstOrDefault(m => m.Name == "RefreshBadges" && m.Parameters.Count == 0);
+            calFreeKeyField = eventCalendarType.Fields.FirstOrDefault(f => f.Name == "FreeKey");
+            calPremKeyField = eventCalendarType.Fields.FirstOrDefault(f => f.Name == "PremiumKey");
+            calFreeDaysField = eventCalendarType.Fields.FirstOrDefault(f => f.Name == "FreeDays");
+            calPremDaysField = eventCalendarType.Fields.FirstOrDefault(f => f.Name == "PremiumDays");
 
-            var vMs = new VariableDefinition(pawPassMilestoneType);
-            var vI = new VariableDefinition(module.TypeSystem.Int32);
-            var vDetail = new VariableDefinition(itemDetailRef);
-            var vDefId = new VariableDefinition(module.TypeSystem.Int32);
-            var vRt = new VariableDefinition(steamItemRuntimeType);
-
-            onCompletedMethod.Body.Variables.Add(vMs);
-            onCompletedMethod.Body.Variables.Add(vI);
-            onCompletedMethod.Body.Variables.Add(vDetail);
-            onCompletedMethod.Body.Variables.Add(vDefId);
-            onCompletedMethod.Body.Variables.Add(vRt);
-
-            var il = onCompletedMethod.Body.GetILProcessor();
-            var retEnd = il.Create(OpCodes.Ret);
-            var onSuccess = il.Create(OpCodes.Ldc_I4_2);
-
-            il.Emit(OpCodes.Ldsfld, currentMsField);
-            il.Emit(OpCodes.Stloc, vMs);
-            il.Emit(OpCodes.Ldnull);
-            il.Emit(OpCodes.Stsfld, currentMsField);
-            il.Emit(OpCodes.Ldc_I4_0);
-            il.Emit(OpCodes.Stsfld, busyField);
-
-            il.Emit(OpCodes.Ldarg_0);
-            il.Emit(OpCodes.Brtrue, onSuccess);
-            il.Emit(OpCodes.Ldc_I4_S, (sbyte)30);
-            il.Emit(OpCodes.Stsfld, cooldownField);
-            il.Emit(OpCodes.Ret);
-
-            il.Append(onSuccess);
-            il.Emit(OpCodes.Stsfld, cooldownField);
-
-            var tryStart = il.Create(OpCodes.Ldarg_1);
-            var afterLoop = il.Create(OpCodes.Ldsfld, catInvInstanceField);
-            var loopBody = il.Create(OpCodes.Ldarg_1);
-            var loopNext = il.Create(OpCodes.Ldloc, vI);
-            var loopCond = il.Create(OpCodes.Ldloc, vI);
-            var invokeAct = il.Create(OpCodes.Callvirt, actionInvokeRef);
-            var checkPopup = il.Create(OpCodes.Ldloc, vMs);
-            var fallbackConsumable = il.Create(OpCodes.Ldloc, vRt);
-            var checkShowPopup = il.Create(OpCodes.Brtrue, loopNext);
-            var updateMgr = il.Create(OpCodes.Ldsfld, mgrInstanceField);
-            var leaveEnd = il.Create(OpCodes.Leave, retEnd);
-
-            il.Append(tryStart);
-            il.Emit(OpCodes.Brfalse, afterLoop);
-            il.Emit(OpCodes.Ldc_I4_0);
-            il.Emit(OpCodes.Stloc, vI);
-            il.Emit(OpCodes.Br, loopCond);
-
-            il.Append(loopBody);
-            il.Emit(OpCodes.Ldloc, vI);
-            il.Emit(OpCodes.Ldelem_Any, itemDetailRef);
-            il.Emit(OpCodes.Stloc, vDetail);
-
-            il.Emit(OpCodes.Call, incrementItemsMethod);
-
-            il.Emit(OpCodes.Ldloca, vDetail);
-            il.Emit(OpCodes.Call, getDefinitionRef);
-            il.Emit(OpCodes.Ldfld, itemDataIdFieldRef);
-            il.Emit(OpCodes.Stloc, vDefId);
-
-            il.Emit(OpCodes.Ldsfld, idRefInstField);
-            il.Emit(OpCodes.Brfalse, loopNext);
-            il.Emit(OpCodes.Ldsfld, idRefInstField);
-            il.Emit(OpCodes.Ldloc, vDefId);
-            il.Emit(OpCodes.Ldloca, vRt);
-            il.Emit(OpCodes.Callvirt, tryGetItemMethod);
-            il.Emit(OpCodes.Brfalse, loopNext);
-            il.Emit(OpCodes.Ldloc, vRt);
-            il.Emit(OpCodes.Brfalse, loopNext);
-
-            il.Emit(OpCodes.Ldloc, vRt);
-            il.Emit(OpCodes.Ldfld, onItemUpdatedField);
-            il.Emit(OpCodes.Dup);
-            il.Emit(OpCodes.Brtrue, invokeAct);
-            il.Emit(OpCodes.Pop);
-            il.Emit(OpCodes.Br, checkPopup);
-
-            il.Append(invokeAct);
-
-            il.Append(checkPopup);
-            il.Emit(OpCodes.Brfalse, fallbackConsumable);
-            il.Emit(OpCodes.Ldloc, vMs);
-            il.Emit(OpCodes.Ldloc, vDefId);
-            il.Emit(OpCodes.Call, isConsumableRewardMethod);
-            il.Emit(OpCodes.Br, checkShowPopup);
-
-            il.Append(fallbackConsumable);
-            il.Emit(OpCodes.Callvirt, isConsumableProp);
-
-            il.Append(checkShowPopup);
-            il.Emit(OpCodes.Ldsfld, popupInstanceField);
-            il.Emit(OpCodes.Call, ctx.OpImplicitRef);
-            il.Emit(OpCodes.Brfalse, loopNext);
-            il.Emit(OpCodes.Ldsfld, popupInstanceField);
-            il.Emit(OpCodes.Ldloc, vDefId);
-            il.Emit(OpCodes.Callvirt, showPopupMethod);
-
-            il.Append(loopNext);
-            il.Emit(OpCodes.Ldc_I4_1);
-            il.Emit(OpCodes.Add);
-            il.Emit(OpCodes.Stloc, vI);
-
-            il.Append(loopCond);
-            il.Emit(OpCodes.Ldarg_1);
-            il.Emit(OpCodes.Ldlen);
-            il.Emit(OpCodes.Conv_I4);
-            il.Emit(OpCodes.Blt, loopBody);
-
-            il.Append(afterLoop);
-            il.Emit(OpCodes.Call, ctx.OpImplicitRef);
-            il.Emit(OpCodes.Brfalse, updateMgr);
-            il.Emit(OpCodes.Ldsfld, catInvInstanceField);
-            il.Emit(OpCodes.Callvirt, catInvUpdateVisualsMethod);
-
-            il.Append(updateMgr);
-            il.Emit(OpCodes.Call, ctx.OpImplicitRef);
-            il.Emit(OpCodes.Brfalse, leaveEnd);
-            il.Emit(OpCodes.Ldsfld, mgrInstanceField);
-            il.Emit(OpCodes.Callvirt, dismissHighlightMethod);
-            il.Emit(OpCodes.Ldsfld, mgrInstanceField);
-            il.Emit(OpCodes.Callvirt, refreshMethod);
-
-            il.Append(leaveEnd);
-
-            var catchStart = il.Create(OpCodes.Pop);
-            il.Append(catchStart);
-            il.Emit(OpCodes.Leave, retEnd);
-            il.Append(retEnd);
-
-            onCompletedMethod.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Catch)
+            if (calPrivateField != null && refreshBadges != null &&
+                calFreeKeyField != null && calPremKeyField != null &&
+                calFreeDaysField != null && calPremDaysField != null)
             {
-                CatchType = ctx.ExceptionRef,
-                TryStart = tryStart,
-                TryEnd = catchStart,
-                HandlerStart = catchStart,
-                HandlerEnd = retEnd
-            });
-
-            onCompletedMethod.Body.OptimizeMacros();
-            pawPassMgrType.Methods.Add(onCompletedMethod);
+                PatchContext.EnsurePublic(calLoaderType);
+                PatchContext.EnsurePublic(eventCalendarType);
+                PatchContext.EnsurePublic(refreshBadges);
+                PatchContext.EnsurePublic(calFreeKeyField);
+                PatchContext.EnsurePublic(calPremKeyField);
+                PatchContext.EnsurePublic(calFreeDaysField);
+                PatchContext.EnsurePublic(calPremDaysField);
+                getCalendarGetter = PatchContext.EnsureFieldGetter(calLoaderType, calPrivateField, "GetEventCalendar");
+                refreshCalBadgesMethod = refreshBadges;
+            }
         }
 
-        // 2. Helper: FindClaimableInList(List<PawPassMilestone> list, int reachedCount) -> PawPassMilestone
+        bool hasCalendarSupport = getCalendarGetter != null && refreshCalBadgesMethod != null &&
+                                  calLoaderType != null && eventCalendarType != null;
+
+        // 1. Helper: FindClaimableInList(List<PawPassMilestone> list, int reachedCount) -> PawPassMilestone
         var findInListMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "FindClaimableInList");
         if (findInListMethod == null)
         {
@@ -407,7 +302,374 @@ public sealed class AutoPawPassPatch : IPatchModule
             pawPassMgrType.Methods.Add(findInListMethod);
         }
 
-        // 3. Helper: FindClaimableInPass(PawPassEntity pass) -> PawPassMilestone
+        // 2. Опциональные хелперы праздничного адвент-календаря: FindClaimableInCalendars() и RefreshCalendarBadges()
+        MethodDefinition? findInCalendarsMethod = null;
+        MethodDefinition? refreshAllCalBadgesMethod = null;
+
+        if (hasCalendarSupport)
+        {
+            var findInSingleCal = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "FindClaimableInSingleCalendar");
+            if (findInSingleCal == null)
+            {
+                findInSingleCal = new MethodDefinition(
+                    "FindClaimableInSingleCalendar",
+                    MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                    pawPassMilestoneType);
+                findInSingleCal.Parameters.Add(new ParameterDefinition("cal", ParameterAttributes.None, eventCalendarType!));
+                findInSingleCal.Body.InitLocals = true;
+                var vRes = new VariableDefinition(pawPassMilestoneType);
+                findInSingleCal.Body.Variables.Add(vRes);
+
+                var il = findInSingleCal.Body.GetILProcessor();
+                var retNull = il.Create(OpCodes.Ldnull);
+                var retRes = il.Create(OpCodes.Ldloc, vRes);
+                var checkPrem = il.Create(OpCodes.Ldarg_0);
+
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Call, ctx.OpImplicitRef);
+                il.Emit(OpCodes.Brfalse, retNull);
+
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, calFreeKeyField!);
+                il.Emit(OpCodes.Call, ctx.OpImplicitRef);
+                il.Emit(OpCodes.Brfalse, checkPrem);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, calFreeKeyField!);
+                il.Emit(OpCodes.Callvirt, hasItemMethod);
+                il.Emit(OpCodes.Brfalse, checkPrem);
+
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, calFreeDaysField!);
+                il.Emit(OpCodes.Ldc_I4, int.MaxValue);
+                il.Emit(OpCodes.Call, findInListMethod);
+                il.Emit(OpCodes.Stloc, vRes);
+                il.Emit(OpCodes.Ldloc, vRes);
+                il.Emit(OpCodes.Brtrue, retRes);
+
+                il.Append(checkPrem);
+                il.Emit(OpCodes.Ldfld, calPremKeyField!);
+                il.Emit(OpCodes.Call, ctx.OpImplicitRef);
+                il.Emit(OpCodes.Brfalse, retNull);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, calPremKeyField!);
+                il.Emit(OpCodes.Callvirt, hasItemMethod);
+                il.Emit(OpCodes.Brfalse, retNull);
+
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, calPremDaysField!);
+                il.Emit(OpCodes.Ldc_I4, int.MaxValue);
+                il.Emit(OpCodes.Call, findInListMethod);
+                il.Emit(OpCodes.Ret);
+
+                il.Append(retRes);
+                il.Emit(OpCodes.Ret);
+
+                il.Append(retNull);
+                il.Emit(OpCodes.Ret);
+
+                findInSingleCal.Body.OptimizeMacros();
+                pawPassMgrType.Methods.Add(findInSingleCal);
+            }
+
+            findInCalendarsMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "FindClaimableInCalendars");
+            if (findInCalendarsMethod == null)
+            {
+                findInCalendarsMethod = new MethodDefinition(
+                    "FindClaimableInCalendars",
+                    MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                    pawPassMilestoneType);
+                findInCalendarsMethod.Body.InitLocals = true;
+
+                var vObjs = new VariableDefinition(uObjectArrayRef);
+                var vI = new VariableDefinition(module.TypeSystem.Int32);
+                var vLoader = new VariableDefinition(calLoaderType!);
+                var vFound = new VariableDefinition(pawPassMilestoneType);
+                findInCalendarsMethod.Body.Variables.Add(vObjs);
+                findInCalendarsMethod.Body.Variables.Add(vI);
+                findInCalendarsMethod.Body.Variables.Add(vLoader);
+                findInCalendarsMethod.Body.Variables.Add(vFound);
+
+                var il = findInCalendarsMethod.Body.GetILProcessor();
+                var retNull = il.Create(OpCodes.Ldnull);
+                var loopBody = il.Create(OpCodes.Ldloc, vObjs);
+                var loopNext = il.Create(OpCodes.Ldloc, vI);
+                var loopCond = il.Create(OpCodes.Ldloc, vI);
+
+                il.Emit(OpCodes.Ldtoken, calLoaderType!);
+                il.Emit(OpCodes.Call, getTypeFromHandleRef);
+                il.Emit(OpCodes.Call, findObjectsAllRef);
+                il.Emit(OpCodes.Stloc, vObjs);
+                il.Emit(OpCodes.Ldloc, vObjs);
+                il.Emit(OpCodes.Brfalse, retNull);
+
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Stloc, vI);
+                il.Emit(OpCodes.Br, loopCond);
+
+                il.Append(loopBody);
+                il.Emit(OpCodes.Ldloc, vI);
+                il.Emit(OpCodes.Ldelem_Ref);
+                il.Emit(OpCodes.Isinst, calLoaderType!);
+                il.Emit(OpCodes.Stloc, vLoader);
+                il.Emit(OpCodes.Ldloc, vLoader);
+                il.Emit(OpCodes.Call, ctx.OpImplicitRef);
+                il.Emit(OpCodes.Brfalse, loopNext);
+
+                il.Emit(OpCodes.Ldloc, vLoader);
+                il.Emit(OpCodes.Callvirt, getCalendarGetter!);
+                il.Emit(OpCodes.Call, findInSingleCal);
+                il.Emit(OpCodes.Stloc, vFound);
+                il.Emit(OpCodes.Ldloc, vFound);
+                var retFound = il.Create(OpCodes.Ldloc, vFound);
+                il.Emit(OpCodes.Brtrue, retFound);
+
+                il.Append(loopNext);
+                il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Add);
+                il.Emit(OpCodes.Stloc, vI);
+
+                il.Append(loopCond);
+                il.Emit(OpCodes.Ldloc, vObjs);
+                il.Emit(OpCodes.Ldlen);
+                il.Emit(OpCodes.Conv_I4);
+                il.Emit(OpCodes.Blt, loopBody);
+                il.Emit(OpCodes.Br, retNull);
+
+                il.Append(retFound);
+                il.Emit(OpCodes.Ret);
+
+                il.Append(retNull);
+                il.Emit(OpCodes.Ret);
+
+                findInCalendarsMethod.Body.OptimizeMacros();
+                pawPassMgrType.Methods.Add(findInCalendarsMethod);
+            }
+
+            refreshAllCalBadgesMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "RefreshAllCalendarBadges");
+            if (refreshAllCalBadgesMethod == null)
+            {
+                refreshAllCalBadgesMethod = new MethodDefinition(
+                    "RefreshAllCalendarBadges",
+                    MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                    module.TypeSystem.Void);
+                refreshAllCalBadgesMethod.Body.InitLocals = true;
+
+                var vObjs = new VariableDefinition(uObjectArrayRef);
+                var vI = new VariableDefinition(module.TypeSystem.Int32);
+                var vLoader = new VariableDefinition(calLoaderType!);
+                refreshAllCalBadgesMethod.Body.Variables.Add(vObjs);
+                refreshAllCalBadgesMethod.Body.Variables.Add(vI);
+                refreshAllCalBadgesMethod.Body.Variables.Add(vLoader);
+
+                var il = refreshAllCalBadgesMethod.Body.GetILProcessor();
+                var retDone = il.Create(OpCodes.Ret);
+                var loopBody = il.Create(OpCodes.Ldloc, vObjs);
+                var loopNext = il.Create(OpCodes.Ldloc, vI);
+                var loopCond = il.Create(OpCodes.Ldloc, vI);
+
+                il.Emit(OpCodes.Ldtoken, calLoaderType!);
+                il.Emit(OpCodes.Call, getTypeFromHandleRef);
+                il.Emit(OpCodes.Call, findObjectsAllRef);
+                il.Emit(OpCodes.Stloc, vObjs);
+                il.Emit(OpCodes.Ldloc, vObjs);
+                il.Emit(OpCodes.Brfalse, retDone);
+
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Stloc, vI);
+                il.Emit(OpCodes.Br, loopCond);
+
+                il.Append(loopBody);
+                il.Emit(OpCodes.Ldloc, vI);
+                il.Emit(OpCodes.Ldelem_Ref);
+                il.Emit(OpCodes.Isinst, calLoaderType!);
+                il.Emit(OpCodes.Stloc, vLoader);
+                il.Emit(OpCodes.Ldloc, vLoader);
+                il.Emit(OpCodes.Call, ctx.OpImplicitRef);
+                il.Emit(OpCodes.Brfalse, loopNext);
+
+                il.Emit(OpCodes.Ldloc, vLoader);
+                il.Emit(OpCodes.Callvirt, refreshCalBadgesMethod!);
+
+                il.Append(loopNext);
+                il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Add);
+                il.Emit(OpCodes.Stloc, vI);
+
+                il.Append(loopCond);
+                il.Emit(OpCodes.Ldloc, vObjs);
+                il.Emit(OpCodes.Ldlen);
+                il.Emit(OpCodes.Conv_I4);
+                il.Emit(OpCodes.Blt, loopBody);
+
+                il.Append(retDone);
+                refreshAllCalBadgesMethod.Body.OptimizeMacros();
+                pawPassMgrType.Methods.Add(refreshAllCalBadgesMethod);
+            }
+        }
+
+        // 3. Callback: OnAutoClaimCompleted(bool success, ItemDetail[] rewards)
+        var onCompletedMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "OnAutoClaimCompleted");
+        if (onCompletedMethod == null)
+        {
+            onCompletedMethod = new MethodDefinition(
+                "OnAutoClaimCompleted",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.Void);
+            onCompletedMethod.Parameters.Add(new ParameterDefinition("success", ParameterAttributes.None, module.TypeSystem.Boolean));
+            onCompletedMethod.Parameters.Add(new ParameterDefinition("rewards", ParameterAttributes.None, itemDetailArrayRef));
+            onCompletedMethod.Body.InitLocals = true;
+
+            var vMs = new VariableDefinition(pawPassMilestoneType);
+            var vI = new VariableDefinition(module.TypeSystem.Int32);
+            var vDetail = new VariableDefinition(itemDetailRef);
+            var vDefId = new VariableDefinition(module.TypeSystem.Int32);
+            var vRt = new VariableDefinition(steamItemRuntimeType);
+
+            onCompletedMethod.Body.Variables.Add(vMs);
+            onCompletedMethod.Body.Variables.Add(vI);
+            onCompletedMethod.Body.Variables.Add(vDetail);
+            onCompletedMethod.Body.Variables.Add(vDefId);
+            onCompletedMethod.Body.Variables.Add(vRt);
+
+            var il = onCompletedMethod.Body.GetILProcessor();
+            var retEnd = il.Create(OpCodes.Ret);
+            var onSuccess = il.Create(OpCodes.Ldc_I4_2);
+
+            il.Emit(OpCodes.Ldsfld, currentMsField);
+            il.Emit(OpCodes.Stloc, vMs);
+            il.Emit(OpCodes.Ldnull);
+            il.Emit(OpCodes.Stsfld, currentMsField);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stsfld, busyField);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Brtrue, onSuccess);
+            il.Emit(OpCodes.Ldc_I4_S, (sbyte)30);
+            il.Emit(OpCodes.Stsfld, cooldownField);
+            il.Emit(OpCodes.Ret);
+
+            il.Append(onSuccess);
+            il.Emit(OpCodes.Stsfld, cooldownField);
+
+            var tryStart = il.Create(OpCodes.Ldarg_1);
+            var afterLoop = il.Create(OpCodes.Ldsfld, catInvInstanceField);
+            var loopBody = il.Create(OpCodes.Ldarg_1);
+            var loopNext = il.Create(OpCodes.Ldloc, vI);
+            var loopCond = il.Create(OpCodes.Ldloc, vI);
+            var invokeAct = il.Create(OpCodes.Callvirt, actionInvokeRef);
+            var checkPopup = il.Create(OpCodes.Ldloc, vMs);
+            var fallbackConsumable = il.Create(OpCodes.Ldloc, vRt);
+            var checkShowPopup = il.Create(OpCodes.Brtrue, loopNext);
+            var updateMgr = il.Create(OpCodes.Ldsfld, mgrInstanceField);
+            var leaveEnd = il.Create(OpCodes.Leave, retEnd);
+            var afterMgrUpdate = refreshAllCalBadgesMethod != null
+                ? il.Create(OpCodes.Call, refreshAllCalBadgesMethod)
+                : leaveEnd;
+
+            il.Append(tryStart);
+            il.Emit(OpCodes.Brfalse, afterLoop);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, vI);
+            il.Emit(OpCodes.Br, loopCond);
+
+            il.Append(loopBody);
+            il.Emit(OpCodes.Ldloc, vI);
+            il.Emit(OpCodes.Ldelem_Any, itemDetailRef);
+            il.Emit(OpCodes.Stloc, vDetail);
+
+            il.Emit(OpCodes.Call, incrementItemsMethod);
+
+            il.Emit(OpCodes.Ldloca, vDetail);
+            il.Emit(OpCodes.Call, getDefinitionRef);
+            il.Emit(OpCodes.Ldfld, itemDataIdFieldRef);
+            il.Emit(OpCodes.Stloc, vDefId);
+
+            il.Emit(OpCodes.Ldsfld, idRefInstField);
+            il.Emit(OpCodes.Brfalse, loopNext);
+            il.Emit(OpCodes.Ldsfld, idRefInstField);
+            il.Emit(OpCodes.Ldloc, vDefId);
+            il.Emit(OpCodes.Ldloca, vRt);
+            il.Emit(OpCodes.Callvirt, tryGetItemMethod);
+            il.Emit(OpCodes.Brfalse, loopNext);
+            il.Emit(OpCodes.Ldloc, vRt);
+            il.Emit(OpCodes.Brfalse, loopNext);
+
+            il.Emit(OpCodes.Ldloc, vRt);
+            il.Emit(OpCodes.Ldfld, onItemUpdatedField);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Brtrue, invokeAct);
+            il.Emit(OpCodes.Pop);
+            il.Emit(OpCodes.Br, checkPopup);
+
+            il.Append(invokeAct);
+
+            il.Append(checkPopup);
+            il.Emit(OpCodes.Brfalse, fallbackConsumable);
+            il.Emit(OpCodes.Ldloc, vMs);
+            il.Emit(OpCodes.Ldloc, vDefId);
+            il.Emit(OpCodes.Call, isConsumableRewardMethod);
+            il.Emit(OpCodes.Br, checkShowPopup);
+
+            il.Append(fallbackConsumable);
+            il.Emit(OpCodes.Callvirt, isConsumableProp);
+
+            il.Append(checkShowPopup);
+            il.Emit(OpCodes.Ldsfld, popupInstanceField);
+            il.Emit(OpCodes.Call, ctx.OpImplicitRef);
+            il.Emit(OpCodes.Brfalse, loopNext);
+            il.Emit(OpCodes.Ldsfld, popupInstanceField);
+            il.Emit(OpCodes.Ldloc, vDefId);
+            il.Emit(OpCodes.Callvirt, showPopupMethod);
+
+            il.Append(loopNext);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, vI);
+
+            il.Append(loopCond);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldlen);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Blt, loopBody);
+
+            il.Append(afterLoop);
+            il.Emit(OpCodes.Call, ctx.OpImplicitRef);
+            il.Emit(OpCodes.Brfalse, updateMgr);
+            il.Emit(OpCodes.Ldsfld, catInvInstanceField);
+            il.Emit(OpCodes.Callvirt, catInvUpdateVisualsMethod);
+
+            il.Append(updateMgr);
+            il.Emit(OpCodes.Call, ctx.OpImplicitRef);
+            il.Emit(OpCodes.Brfalse, afterMgrUpdate);
+            il.Emit(OpCodes.Ldsfld, mgrInstanceField);
+            il.Emit(OpCodes.Callvirt, updateNotificationsMethod);
+            il.Emit(OpCodes.Ldsfld, mgrInstanceField);
+            il.Emit(OpCodes.Callvirt, refreshMethod);
+
+            if (refreshAllCalBadgesMethod != null)
+                il.Append(afterMgrUpdate);
+
+            il.Append(leaveEnd);
+
+            var catchStart = il.Create(OpCodes.Pop);
+            il.Append(catchStart);
+            il.Emit(OpCodes.Leave, retEnd);
+            il.Append(retEnd);
+
+            onCompletedMethod.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Catch)
+            {
+                CatchType = ctx.ExceptionRef,
+                TryStart = tryStart,
+                TryEnd = catchStart,
+                HandlerStart = catchStart,
+                HandlerEnd = retEnd
+            });
+
+            onCompletedMethod.Body.OptimizeMacros();
+            pawPassMgrType.Methods.Add(onCompletedMethod);
+        }
+
+        // 4. Helper: FindClaimableInPass(PawPassEntity pass) -> PawPassMilestone
         var findInPassMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "FindClaimableInPass");
         if (findInPassMethod == null)
         {
@@ -464,7 +726,6 @@ public sealed class AutoPawPassPatch : IPatchModule
             il.Emit(OpCodes.Ldc_I4_0);
             il.Emit(OpCodes.Ble, retNull);
 
-            // Проверка реального наличия FreeKey в Steam перед обходом бесплатной дорожки
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldfld, freeKeyField);
             il.Emit(OpCodes.Call, ctx.OpImplicitRef);
@@ -482,7 +743,6 @@ public sealed class AutoPawPassPatch : IPatchModule
             il.Emit(OpCodes.Ldloc, vRes);
             il.Emit(OpCodes.Brtrue, retRes);
 
-            // Проверка реального наличия PremiumKey в Steam перед обходом премиум-дорожки
             il.Append(checkPremTrack);
             il.Emit(OpCodes.Ldfld, premKeyField);
             il.Emit(OpCodes.Call, ctx.OpImplicitRef);
@@ -508,7 +768,7 @@ public sealed class AutoPawPassPatch : IPatchModule
             pawPassMgrType.Methods.Add(findInPassMethod);
         }
 
-        // 4. Main: TryAutoClaimPawPass()
+        // 5. Main: TryAutoClaimPawPass() (PawPass + праздничные дверцы EventCalendar)
         var mainClaimMethod = pawPassMgrType.Methods.FirstOrDefault(m => m.Name == "TryAutoClaimPawPass");
         if (mainClaimMethod == null)
         {
@@ -582,6 +842,9 @@ public sealed class AutoPawPassPatch : IPatchModule
             var pBody = il.Create(OpCodes.Ldloc, vPlayable);
             var pCond = il.Create(OpCodes.Ldloc, vI);
             var leaveRet = il.Create(OpCodes.Leave, retOut);
+            var checkCalendars = findInCalendarsMethod != null
+                ? il.Create(OpCodes.Call, findInCalendarsMethod)
+                : leaveRet;
 
             il.Append(tryStart);
             il.Emit(OpCodes.Ldfld, activePassField);
@@ -608,7 +871,7 @@ public sealed class AutoPawPassPatch : IPatchModule
             il.Emit(OpCodes.Callvirt, playablePassesMethod);
             il.Emit(OpCodes.Stloc, vPlayable);
             il.Emit(OpCodes.Ldloc, vPlayable);
-            il.Emit(OpCodes.Brfalse, leaveRet);
+            il.Emit(OpCodes.Brfalse, checkCalendars);
             il.Emit(OpCodes.Ldc_I4_0);
             il.Emit(OpCodes.Stloc, vI);
             il.Emit(OpCodes.Br, pCond);
@@ -630,6 +893,15 @@ public sealed class AutoPawPassPatch : IPatchModule
             il.Emit(OpCodes.Ldloc, vPlayable);
             il.Emit(OpCodes.Callvirt, listPassCountRef);
             il.Emit(OpCodes.Blt, pBody);
+
+            if (findInCalendarsMethod != null)
+            {
+                il.Append(checkCalendars);
+                il.Emit(OpCodes.Stloc, vTarget);
+                il.Emit(OpCodes.Ldloc, vTarget);
+                il.Emit(OpCodes.Brtrue, doClaim);
+            }
+
             il.Emit(OpCodes.Br, leaveRet);
 
             il.Append(doClaim);
@@ -672,6 +944,8 @@ public sealed class AutoPawPassPatch : IPatchModule
         }
 
         PatchContext.RegisterScheduledCall(dispatcher, mainClaimMethod);
-        log?.Invoke("  [+] PawPassManager.TryAutoClaimPawPass -> фоновый авто-сбор достигнутых наград сезона PawPass");
+        log?.Invoke(hasCalendarSupport
+            ? "  [+] PawPassManager.TryAutoClaimPawPass -> фоновый авто-сбор наград PawPass и дверец EventCalendar"
+            : "  [+] PawPassManager.TryAutoClaimPawPass -> фоновый авто-сбор достигнутых наград сезона PawPass");
     }
 }

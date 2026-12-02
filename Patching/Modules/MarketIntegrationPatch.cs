@@ -818,6 +818,23 @@ public sealed class MarketIntegrationPatch : IPatchModule
             canSlotDup.Body.OptimizeMacros();
         }
 
+        // Хук A2 (v_dec02+): Защита дорогих скинов от случайного удаления в корзине Steam.TrashCan.IsProtected
+        var trashCanType = ctx.FindType("Steam.TrashCan");
+        var isTrashProt = trashCanType?.Methods.FirstOrDefault(m => m.Name == "IsProtected" && m.IsStatic && m.Parameters.Count == 1);
+        if (isTrashProt is { HasBody: true } &&
+            !isTrashProt.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("IsProtectedFromCraft") == true))
+        {
+            isTrashProt.Body.SimplifyMacros();
+            var ilTrash = isTrashProt.Body.GetILProcessor();
+            var firstTrash = isTrashProt.Body.Instructions[0];
+            ilTrash.InsertBefore(firstTrash, ilTrash.Create(OpCodes.Ldarg_0));
+            ilTrash.InsertBefore(firstTrash, ilTrash.Create(OpCodes.Call, isProtectedMethod));
+            ilTrash.InsertBefore(firstTrash, ilTrash.Create(OpCodes.Brfalse, firstTrash));
+            ilTrash.InsertBefore(firstTrash, ilTrash.Create(OpCodes.Ldc_I4_1));
+            ilTrash.InsertBefore(firstTrash, ilTrash.Create(OpCodes.Ret));
+            isTrashProt.Body.OptimizeMacros();
+        }
+
         // Хук B: Отображение цены и метки защиты в ItemTooltip.Show
         var showTooltip = itemTooltipType.Methods.FirstOrDefault(m =>
             m.Name == "Show" && m.Parameters.Count == 3 && m.Parameters[2].ParameterType.FullName == "BongoCat.SteamItemRuntime");
@@ -866,19 +883,36 @@ public sealed class MarketIntegrationPatch : IPatchModule
             }
         }
 
-        // Хук E: O(N) экспорт реального инвентаря в CatInventory.HandleInventoryUpdate
+        // Хук E: O(N) экспорт реального инвентаря в CatInventory.HandleInventoryUpdate (сразу после UpdateVisuals, до ветвления IsPremium)
         var handleInvUpdate = catInventoryType.Methods.FirstOrDefault(m => m.Name == "HandleInventoryUpdate");
         if (handleInvUpdate is { HasBody: true } &&
             !handleInvUpdate.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("ExportInventory") == true))
         {
-            var finalRet = handleInvUpdate.Body.Instructions.LastOrDefault(i => i.OpCode == OpCodes.Ret);
-            if (finalRet != null)
+            var updateVisCall = handleInvUpdate.Body.Instructions.FirstOrDefault(
+                i => (i.OpCode == OpCodes.Call || i.OpCode == OpCodes.Callvirt) &&
+                     i.Operand?.ToString()?.Contains("CatInventory::UpdateVisuals") == true);
+
+            if (updateVisCall != null)
             {
                 handleInvUpdate.Body.SimplifyMacros();
                 var il = handleInvUpdate.Body.GetILProcessor();
-                il.InsertBefore(finalRet, il.Create(OpCodes.Ldarg_0));
-                il.InsertBefore(finalRet, il.Create(OpCodes.Call, exportInvMethod));
+                var ldThis = il.Create(OpCodes.Ldarg_0);
+                var callExp = il.Create(OpCodes.Call, exportInvMethod);
+                il.InsertAfter(updateVisCall, ldThis);
+                il.InsertAfter(ldThis, callExp);
                 handleInvUpdate.Body.OptimizeMacros();
+            }
+            else
+            {
+                var finalRet = handleInvUpdate.Body.Instructions.LastOrDefault(i => i.OpCode == OpCodes.Ret);
+                if (finalRet != null)
+                {
+                    handleInvUpdate.Body.SimplifyMacros();
+                    var il = handleInvUpdate.Body.GetILProcessor();
+                    il.InsertBefore(finalRet, il.Create(OpCodes.Ldarg_0));
+                    il.InsertBefore(finalRet, il.Create(OpCodes.Call, exportInvMethod));
+                    handleInvUpdate.Body.OptimizeMacros();
+                }
             }
         }
 

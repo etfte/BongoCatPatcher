@@ -111,7 +111,16 @@ public sealed class CoreUnlocksPatch : IPatchModule
             }
         }
 
-        // 6. InventoryItem: отключение индикатора 'NEW'
+        // 6. PremiumCalendarBanner (декабрьское обновление): визуальный доступ к панели премиум-календаря
+        var premCalendarBanner = ctx.FindType("BongoCat.Calendars.PremiumCalendarBanner");
+        var calIsOwned = premCalendarBanner?.Methods.FirstOrDefault(m => m.Name == "get_IsOwned" && m.Parameters.Count == 0);
+        if (calIsOwned != null)
+        {
+            PatchContext.PatchReturnBool(calIsOwned, true);
+            log?.Invoke("  [+] PremiumCalendarBanner.IsOwned -> true (доступ к панели праздничного календаря)");
+        }
+
+        // 7. InventoryItem: отключение индикатора 'NEW' (UpdateInventoryItem + Refresh / OnItemUpdated)
         var inventoryItem = ctx.FindType("BongoCat.InventoryItem");
         if (inventoryItem != null)
         {
@@ -122,15 +131,16 @@ public sealed class CoreUnlocksPatch : IPatchModule
                 log?.Invoke("  [+] InventoryItem.UpdateInventoryItem -> индикатор 'NEW' отключён");
             }
 
-            var onItemUpdated = inventoryItem.Methods.FirstOrDefault(m => m.Name == "OnItemUpdated");
-            if (onItemUpdated != null)
+            var refreshOrUpdated = inventoryItem.Methods.FirstOrDefault(m => m.Name == "Refresh" && m.Parameters.Count == 0)
+                                ?? inventoryItem.Methods.FirstOrDefault(m => m.Name == "OnItemUpdated");
+            if (refreshOrUpdated != null)
             {
-                PatchOnItemUpdatedIsNew(onItemUpdated);
-                log?.Invoke("  [+] InventoryItem.OnItemUpdated -> подсветка новизны отключена");
+                PatchOnItemUpdatedIsNew(refreshOrUpdated);
+                log?.Invoke($"  [+] InventoryItem.{refreshOrUpdated.Name} -> подсветка новизны отключена");
             }
         }
 
-        // 7. CatInventory: авто-сброс флага IsNew
+        // 8. CatInventory: авто-сброс флага IsNew (исключая лямбду аналитики IsPremium в v_dec02+)
         var catInventory = ctx.FindType("BongoCat.CatInventory");
         var nestedC = catInventory?.NestedTypes.FirstOrDefault(nt => nt.Name == "<>c");
         if (nestedC != null)
@@ -138,7 +148,8 @@ public sealed class CoreUnlocksPatch : IPatchModule
             var isNewResetLambdas = nestedC.Methods.Where(m =>
                 m.Name.StartsWith("<HandleInventoryUpdate>") &&
                 m.ReturnType.FullName == "System.Boolean" &&
-                m.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("GetTotalQuantity") == true)).ToList();
+                m.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("GetTotalQuantity") == true) &&
+                !m.Body.Instructions.Any(i => i.Operand?.ToString()?.Contains("IsPremium") == true)).ToList();
 
             if (isNewResetLambdas.Count > 0)
             {
@@ -150,7 +161,7 @@ public sealed class CoreUnlocksPatch : IPatchModule
             else
             {
                 var fallback = nestedC.Methods.FirstOrDefault(
-                    m => m.Name is "<HandleInventoryUpdate>b__29_5" or "<HandleInventoryUpdate>b__30_5");
+                    m => m.Name is "<HandleInventoryUpdate>b__39_5" or "<HandleInventoryUpdate>b__29_5" or "<HandleInventoryUpdate>b__30_5");
                 if (fallback != null)
                 {
                     PatchContext.PatchReturnBool(fallback, true);
