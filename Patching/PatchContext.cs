@@ -10,6 +10,7 @@ public sealed class PatchContext
 {
     public ModuleDefinition Module { get; }
     public DefaultAssemblyResolver Resolver { get; }
+    public PatchOptions Options { get; }
 
     private AssemblyDefinition? _coreModule;
     private AssemblyDefinition? _mscorlib;
@@ -65,10 +66,11 @@ public sealed class PatchContext
     public TypeDefinition OpenDictType => _openDictType ??=
         Mscorlib.MainModule.Types.First(t => t.FullName == "System.Collections.Generic.Dictionary`2");
 
-    public PatchContext(ModuleDefinition module, DefaultAssemblyResolver resolver)
+    public PatchContext(ModuleDefinition module, DefaultAssemblyResolver resolver, PatchOptions? options = null)
     {
         Module = module;
         Resolver = resolver;
+        Options = options ?? new PatchOptions();
     }
 
     public TypeDefinition? FindType(string fullName) =>

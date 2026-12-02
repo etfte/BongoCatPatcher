@@ -65,7 +65,19 @@ public static class PatcherCore
             bool autoPawPass = pawPassType?.Methods.Any(m => m.Name == "TryAutoClaimPawPass") == true;
             bool marketInt = module.Types.Any(t => t.FullName == "BongoCat.BongoMarketHelper");
 
-            return new PatchStatus(true, autoChest, autoPromo, autoExchange, autoPawPass, marketInt);
+            var chestMode = AutoChestMode.BothAlternating;
+            var modeGetter = shopType?.Methods.FirstOrDefault(m => m.Name == "GetAutoChestMode" && m.HasBody);
+            if (modeGetter != null && modeGetter.Body.Instructions.Count > 0)
+            {
+                chestMode = modeGetter.Body.Instructions[0].OpCode.Code switch
+                {
+                    Code.Ldc_I4_1 => AutoChestMode.CosmeticsOnly,
+                    Code.Ldc_I4_2 => AutoChestMode.EmotesOnly,
+                    _ => AutoChestMode.BothAlternating
+                };
+            }
+
+            return new PatchStatus(true, autoChest, autoPromo, autoExchange, autoPawPass, marketInt, chestMode);
         }
         catch
         {
@@ -190,7 +202,7 @@ public static class PatcherCore
                 ReadWrite = true
             });
 
-            var ctx = new PatchContext(assembly.MainModule, resolver);
+            var ctx = new PatchContext(assembly.MainModule, resolver, options);
 
             foreach (var patchModule in Modules)
             {

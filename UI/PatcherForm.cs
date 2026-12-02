@@ -23,6 +23,7 @@ public sealed class PatcherForm : Form
     private Button btnWatch = null!;
 
     private CheckBox chkAutoChest = null!;
+    private ComboBox cmbChestMode = null!;
     private CheckBox chkAutoPromo = null!;
     private CheckBox chkAutoExchange = null!;
     private CheckBox chkAutoPawPass = null!;
@@ -54,8 +55,8 @@ public sealed class PatcherForm : Form
         var saved = PatchOptions.LoadSaved();
 
         Text = "Bongo Cat Assembly Patcher & Steam Market Scanner";
-        Size = new Size(880, 720);
-        MinimumSize = new Size(780, 620);
+        Size = new Size(900, 730);
+        MinimumSize = new Size(800, 630);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = UiTheme.BgDark;
         ForeColor = UiTheme.TextPrimary;
@@ -80,7 +81,7 @@ public sealed class PatcherForm : Form
 
         var lblSubtitle = new Label
         {
-            Text = "Разблокировка скинов, авто-фарм Steam, сканер цен Торговой площадки и защита дорогих вещей",
+            Text = "Разблокировка скинов, авто-фарм сундуков (включая скрытые и эмоции), сканер цен ТП и защита лута",
             Font = new Font("Segoe UI", 9f),
             ForeColor = UiTheme.TextMuted,
             AutoSize = true,
@@ -96,7 +97,7 @@ public sealed class PatcherForm : Form
             AutoSize = false,
             TextAlign = ContentAlignment.MiddleCenter,
             Size = new Size(225, 34),
-            Location = new Point(625, 20),
+            Location = new Point(645, 20),
             Anchor = AnchorStyles.Top | AnchorStyles.Right
         };
 
@@ -122,7 +123,7 @@ public sealed class PatcherForm : Form
         txtPath = new TextBox
         {
             Location = new Point(18, 30),
-            Width = 700,
+            Width = 720,
             Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             BackColor = UiTheme.BgPanel,
             ForeColor = UiTheme.TextSecondary,
@@ -135,7 +136,7 @@ public sealed class PatcherForm : Form
         };
 
         var btnBrowse = UiTheme.CreateButton("Обзор...", UiTheme.BgMutedButton, 110, 27, 9f, Padding.Empty);
-        btnBrowse.Location = new Point(730, 28);
+        btnBrowse.Location = new Point(750, 28);
         btnBrowse.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         btnBrowse.Click += OnBrowseClicked;
 
@@ -146,25 +147,65 @@ public sealed class PatcherForm : Form
         var pnlOptions = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 96,
+            Height = 104,
             ColumnCount = 2,
             RowCount = 3,
             Padding = new Padding(16, 2, 16, 4)
         };
-        pnlOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
-        pnlOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
-        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 33.3f));
-        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 33.3f));
-        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 33.3f));
+        pnlOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54f));
+        pnlOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46f));
+        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 35f));
+        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 32.5f));
+        pnlOptions.RowStyles.Add(new RowStyle(SizeType.Percent, 32.5f));
 
-        chkAutoChest = UiTheme.CreateOptionCheckBox("📦 Авто-открытие сундуков 24/7 (по таймеру за тапы)", saved.AutoOpenChests);
+        // Панель сундуков с выбором режима (Косметика + Эмоции 50/50 | Только косметика | Только эмоции)
+        var pnlChestRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            WrapContents = false,
+            Margin = Padding.Empty
+        };
+
+        chkAutoChest = new CheckBox
+        {
+            Text = "📦 Сундуки 24/7 (даже скрытые):",
+            Checked = saved.AutoOpenChests,
+            AutoSize = true,
+            ForeColor = UiTheme.TextSecondary,
+            Font = new Font("Segoe UI", 9f, FontStyle.Regular),
+            Cursor = Cursors.Hand,
+            Margin = new Padding(2, 5, 6, 2)
+        };
+
+        cmbChestMode = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Width = 198,
+            BackColor = UiTheme.BgPanel,
+            ForeColor = Color.White,
+            FlatStyle = FlatStyle.Flat,
+            Font = new Font("Segoe UI", 8.75f, FontStyle.Regular),
+            Margin = new Padding(0, 3, 4, 2),
+            Enabled = saved.AutoOpenChests
+        };
+        cmbChestMode.Items.AddRange([
+            AutoChestMode.BothAlternating.ToDisplayName(),
+            AutoChestMode.CosmeticsOnly.ToDisplayName(),
+            AutoChestMode.EmotesOnly.ToDisplayName()
+        ]);
+        cmbChestMode.SelectedIndex = Math.Clamp((int)saved.ChestMode, 0, 2);
+        chkAutoChest.CheckedChanged += (_, _) => cmbChestMode.Enabled = chkAutoChest.Checked;
+
+        pnlChestRow.Controls.Add(chkAutoChest);
+        pnlChestRow.Controls.Add(cmbChestMode);
+
         chkAutoPromo = UiTheme.CreateOptionCheckBox("🎁 Авто-выдача секретных промо-предметов и кодов в Steam", saved.AutoGrantPromos);
         chkAutoExchange = UiTheme.CreateOptionCheckBox("♻️ Авто-крафт дубликатов (10 лишних ➔ редкость выше)", saved.AutoExchangeDuplicates);
-        chkAutoPawPass = UiTheme.CreateOptionCheckBox("🐾 Авто-сбор достигнутых наград сезона PawPass", saved.AutoClaimPawPass);
-        chkMarketGuard = UiTheme.CreateOptionCheckBox("💰 Цены ТП в игре, лог дропов и защита дорогих скинов от крафта", saved.MarketIntegration);
+        chkAutoPawPass = UiTheme.CreateOptionCheckBox("🐾 Авто-сбор наград сезона PawPass и дверец Календаря", saved.AutoClaimPawPass);
+        chkMarketGuard = UiTheme.CreateOptionCheckBox("💰 Цены ТП в игре, лог дропов и защита дорогих скинов (крафт + корзина)", saved.MarketIntegration);
         chkMarketGuard.ForeColor = UiTheme.AccentYellow;
 
-        pnlOptions.Controls.Add(chkAutoChest, 0, 0);
+        pnlOptions.Controls.Add(pnlChestRow, 0, 0);
         pnlOptions.Controls.Add(chkAutoPromo, 1, 0);
         pnlOptions.Controls.Add(chkAutoExchange, 0, 1);
         pnlOptions.Controls.Add(chkAutoPawPass, 1, 1);
@@ -240,7 +281,8 @@ public sealed class PatcherForm : Form
         AutoGrantPromos: chkAutoPromo.Checked,
         AutoExchangeDuplicates: chkAutoExchange.Checked,
         AutoClaimPawPass: chkAutoPawPass.Checked,
-        MarketIntegration: chkMarketGuard.Checked);
+        MarketIntegration: chkMarketGuard.Checked,
+        ChestMode: (AutoChestMode)Math.Clamp(cmbChestMode.SelectedIndex, 0, 2));
 
     private void SetBusyState(bool busy)
     {
@@ -273,6 +315,8 @@ public sealed class PatcherForm : Form
             if (status.IsPatched && status.EnabledAutomationsCount > 0)
             {
                 chkAutoChest.Checked = status.AutoOpenChests;
+                cmbChestMode.SelectedIndex = Math.Clamp((int)status.ChestMode, 0, 2);
+                cmbChestMode.Enabled = status.AutoOpenChests;
                 chkAutoPromo.Checked = status.AutoGrantPromos;
                 chkAutoExchange.Checked = status.AutoExchangeDuplicates;
                 chkAutoPawPass.Checked = status.AutoClaimPawPass;
@@ -307,7 +351,8 @@ public sealed class PatcherForm : Form
             lblStatus.BackColor = UiTheme.AccentEmerald;
             if (announce)
             {
-                Log($"[i] Статус: Сборка пропатчена (Сундуки: {(status.AutoOpenChests ? "ВКЛ" : "ВЫКЛ")}, " +
+                string chestText = status.AutoOpenChests ? $"ВКЛ [{status.ChestMode.ToDisplayName()}]" : "ВЫКЛ";
+                Log($"[i] Статус: Сборка пропатчена (Сундуки: {chestText}, " +
                     $"Промо: {(status.AutoGrantPromos ? "ВКЛ" : "ВЫКЛ")}, " +
                     $"Крафт: {(status.AutoExchangeDuplicates ? "ВКЛ" : "ВЫКЛ")}, " +
                     $"PawPass: {(status.AutoClaimPawPass ? "ВКЛ" : "ВЫКЛ")}, " +
@@ -429,13 +474,16 @@ public sealed class PatcherForm : Form
         if (ok)
         {
             Log("[V] Патч успешно завершён!");
+            string chestDesc = options.AutoOpenChests
+                ? $"ВКЛ ({options.ChestMode.ToDisplayName()}, работает при скрытой иконке)"
+                : "ВЫКЛ";
             MessageBox.Show(
                 "Патч успешно применён!\n\n" +
-                "• Все скины, аксессуары и PawPass: РАЗБЛОКИРОВАНЫ\n" +
-                $"• Авто-сундуки 24/7: {(options.AutoOpenChests ? "ВКЛ" : "ВЫКЛ")}\n" +
+                "• Все скины, аксессуары, Календарь и PawPass: РАЗБЛОКИРОВАНЫ\n" +
+                $"• Авто-сундуки 24/7: {chestDesc}\n" +
                 $"• Секретные промо-предметы Steam: {(options.AutoGrantPromos ? "ВКЛ" : "ВЫКЛ")}\n" +
                 $"• Авто-крафт дубликатов (10 ➔ выше): {(options.AutoExchangeDuplicates ? "ВКЛ" : "ВЫКЛ")}\n" +
-                $"• Авто-сбор наград PawPass: {(options.AutoClaimPawPass ? "ВКЛ" : "ВЫКЛ")}\n" +
+                $"• Авто-сбор наград PawPass и Календаря: {(options.AutoClaimPawPass ? "ВКЛ" : "ВЫКЛ")}\n" +
                 $"• Цены ТП, лог дропов и защита скинов: {(options.MarketIntegration ? "ВКЛ" : "ВЫКЛ")}",
                 "Успех",
                 MessageBoxButtons.OK,

@@ -55,6 +55,7 @@ internal static class Program
         bool autoExchangeDuplicates = savedDefaults.AutoExchangeDuplicates;
         bool autoClaimPawPass = savedDefaults.AutoClaimPawPass;
         bool marketIntegration = savedDefaults.MarketIntegration;
+        AutoChestMode chestMode = savedDefaults.ChestMode;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -123,6 +124,24 @@ internal static class Program
                     break;
                 case "--market-guard":
                     marketIntegration = true;
+                    break;
+                case "--chest-mode":
+                    if (i + 1 < args.Length)
+                    {
+                        chestMode = args[++i].ToLowerInvariant() switch
+                        {
+                            "cosmetics" or "normal" or "1" => AutoChestMode.CosmeticsOnly,
+                            "emotes" or "emote" or "2" => AutoChestMode.EmotesOnly,
+                            _ => AutoChestMode.BothAlternating
+                        };
+                    }
+                    else
+                    {
+                        Console.ForegroundColor = ConsoleColor.Red;
+                        Console.WriteLine("[-] Ошибка: параметр --chest-mode требует значения (both | cosmetics | emotes).");
+                        Console.ResetColor();
+                        return 1;
+                    }
                     break;
                 case "-p" or "--path":
                     if (i + 1 < args.Length)
@@ -198,13 +217,13 @@ internal static class Program
         }
 
         var status = PatcherCore.GetPatchStatus(assemblyPath);
-        var options = new PatchOptions(autoOpenChests, autoGrantPromos, autoExchangeDuplicates, autoClaimPawPass, marketIntegration);
+        var options = new PatchOptions(autoOpenChests, autoGrantPromos, autoExchangeDuplicates, autoClaimPawPass, marketIntegration, chestMode);
 
         if (isStatusCheck)
         {
             Console.WriteLine();
-            LogCli($"[STATUS] Сборка: {(status.IsPatched ? "ПРОПАТЧЕНА (все скины, экипировка и PawPass разблокированы)" : "ОРИГИНАЛЬНАЯ / ЧИСТАЯ")}");
-            LogCli($"[STATUS] Авто-открытие сундуков 24/7: {(status.AutoOpenChests ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
+            LogCli($"[STATUS] Сборка: {(status.IsPatched ? "ПРОПАТЧЕНА (все скины, экипировка, Календарь и PawPass разблокированы)" : "ОРИГИНАЛЬНАЯ / ЧИСТАЯ")}");
+            LogCli($"[STATUS] Авто-открытие сундуков 24/7: {(status.AutoOpenChests ? $"АКТИВНО ({status.ChestMode.ToDisplayName()}, работает при скрытой иконке)" : "ВЫКЛЮЧЕНО")}");
             LogCli($"[STATUS] Авто-выдача промо-предметов Steam: {(status.AutoGrantPromos ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
             LogCli($"[STATUS] Авто-крафт дубликатов (10 -> выше): {(status.AutoExchangeDuplicates ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
             LogCli($"[STATUS] Авто-сбор наград PawPass: {(status.AutoClaimPawPass ? "АКТИВНО" : "ВЫКЛЮЧЕНО")}");
@@ -321,6 +340,7 @@ internal static class Program
         Console.WriteLine("  -r, --restore             Восстановить оригинальную сборку из резервной копии");
         Console.WriteLine("  -w, --watch               Запустить Steam Update Guardian (мониторинг)");
         Console.WriteLine("  --auto-chest / --no-auto-chest       Включить/отключить авто-открытие сундуков 24/7");
+        Console.WriteLine("  --chest-mode <both|cosmetics|emotes> Режим авто-сундуков: оба 50/50 (по умолч.), косметика или эмоции");
         Console.WriteLine("  --auto-promo / --no-auto-promo       Включить/отключить авто-выдачу промо-предметов Steam");
         Console.WriteLine("  --auto-exchange / --no-auto-exchange Включить/отключить авто-крафт дубликатов");
         Console.WriteLine("  --auto-pawpass / --no-auto-pawpass   Включить/отключить авто-сбор наград PawPass");
